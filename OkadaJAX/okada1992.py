@@ -1,7 +1,7 @@
 import jax.numpy as jnp
 from .utils import (_UA0, _UB0, _UC0, _UA, _UB, _UC, PI2, fault_geometry, medium_constants,
                     point_geometry,
-                    _blank_where, _dummy_where, _length_scale, _rel_eps, _snap)
+                    _blank_where, _dummy_where, _length_scale, _snap)
 
 
 
@@ -237,27 +237,24 @@ def DC3D(ALPHA, X, Y, Z, DEPTH, DIP, AL1, AL2, AW1, AW2, DISL1, DISL2, DISL3,
 
     
     ## ON NEGATIVE EXTENSION OF FAULT EDGE
-    R12 = jnp.sqrt(XI[0]**2 + ET[1]**2 + Q**2)
-    R21 = jnp.sqrt(XI[1]**2 + ET[0]**2 + Q**2)
-    R22 = jnp.sqrt(XI[1]**2 + ET[1]**2 + Q**2)
 
     KXI[0] = jnp.where(
-        jnp.logical_and(XI[0] < 0.0, R21 + XI[1] < _rel_eps(X) * R21),
+        jnp.logical_and(XI[0] < 0.0, ET[0]**2 + Q**2 <= jnp.finfo(jnp.asarray(X).dtype).eps * XI[0]**2),
         1,
         0
     )
     KXI[1] = jnp.where(
-        jnp.logical_and(XI[0] < 0.0, R22 + XI[1] < _rel_eps(X) * R22),
+        jnp.logical_and(XI[0] < 0.0, ET[1]**2 + Q**2 <= jnp.finfo(jnp.asarray(X).dtype).eps * XI[0]**2),
         1,
         0
     )
     KET[0] = jnp.where(
-        jnp.logical_and(ET[0] < 0.0, R12 + ET[1] < _rel_eps(X) * R12),
+        jnp.logical_and(ET[0] < 0.0, XI[0]**2 + Q**2 <= jnp.finfo(jnp.asarray(X).dtype).eps * ET[0]**2),
         1,
         0
     )
     KET[1] = jnp.where(
-        jnp.logical_and(ET[0] < 0.0, R22 + ET[1] < _rel_eps(X) * R22),
+        jnp.logical_and(ET[0] < 0.0, XI[1]**2 + Q**2 <= jnp.finfo(jnp.asarray(X).dtype).eps * ET[0]**2),
         1,
         0
     )
@@ -317,27 +314,24 @@ def DC3D(ALPHA, X, Y, Z, DEPTH, DIP, AL1, AL2, AW1, AW2, DISL1, DISL2, DISL3,
     
     
     ## ON NEGATIVE EXTENSION OF FAULT EDGE
-    R12 = jnp.sqrt(XI[0]**2 + ET[1]**2 + Q**2)
-    R21 = jnp.sqrt(XI[1]**2 + ET[0]**2 + Q**2)
-    R22 = jnp.sqrt(XI[1]**2 + ET[1]**2 + Q**2)
     
     KXI[0] = jnp.where(
-        jnp.logical_and(XI[0] < 0.0, R21 + XI[1] < _rel_eps(X) * R21),
+        jnp.logical_and(XI[0] < 0.0, ET[0]**2 + Q**2 <= jnp.finfo(jnp.asarray(X).dtype).eps * XI[0]**2),
         1,
         0
     )
     KXI[1] = jnp.where(
-        jnp.logical_and(XI[0] < 0.0, R22 + XI[1] < _rel_eps(X) * R22),
+        jnp.logical_and(XI[0] < 0.0, ET[1]**2 + Q**2 <= jnp.finfo(jnp.asarray(X).dtype).eps * XI[0]**2),
         1,
         0
     )
     KET[0] = jnp.where(
-        jnp.logical_and(ET[0] < 0.0, R12 + ET[1] < _rel_eps(X) * R12),
+        jnp.logical_and(ET[0] < 0.0, XI[0]**2 + Q**2 <= jnp.finfo(jnp.asarray(X).dtype).eps * ET[0]**2),
         1,
         0
     )
     KET[1] = jnp.where(
-        jnp.logical_and(ET[0] < 0.0, R22 + ET[1] < _rel_eps(X) * R22),
+        jnp.logical_and(ET[0] < 0.0, XI[1]**2 + Q**2 <= jnp.finfo(jnp.asarray(X).dtype).eps * ET[0]**2),
         1,
         0
     )

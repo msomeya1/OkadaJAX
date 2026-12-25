@@ -127,6 +127,10 @@ def test_gpu_agrees_with_cpu(fortran_golden, name):
     fn = _kernel(name, True)
     for row in fortran_golden[f"{name}_regular_args"][:50]:
         err = rel_err(_run(fn, name, row, gpu), _run(fn, name, row, cpu)).max()
-        # measured worst case 1.8e-12 (DC3D): XLA's GPU transcendentals round
-        # differently from the CPU ones -- far inside the FORTRAN tolerance
-        assert err < 1e-11, f"{name}: GPU and CPU differ by {err:.3e}"
+        # XLA's GPU transcendentals round differently from the CPU ones.  The
+        # measured worst case is 2.9e-11 (SRECTF, a nearly vertical row with
+        # cos(dip) = 1.8e-3; it rose from below 1e-11 when R + ET and R + XI
+        # began to be computed without cancellation, which rounds differently);
+        # the other kernels stay below 5e-12.  1e-10 is still an order of
+        # magnitude inside the FORTRAN tolerance TOL = 1e-9.
+        assert err < 1e-10, f"{name}: GPU and CPU differ by {err:.3e}"

@@ -107,7 +107,7 @@ jax.config.update("jax_enable_x64", True)
 
 `OkadaJAX` does not do this for you, because it changes the behaviour of every JAX computation in the process. A warning is displayed if `OkadaJAX` runs in `float32` or lower precision; see Remark 4 for what that costs.
 
-For Hamiltonian Monte Carlo the difference is not a matter of a few digits. In `7_OkadaWrapper_Bayesian_demo.ipynb`, NUTS run in `float32` adapted its step size down to about `1e-7` and hit the maximum tree depth (1023 leapfrog steps) on every sample: rounding errors in the gradient and in the energy prevented it from integrating a usable trajectory. 10,000 samples took two hours and gave an effective sample size of only 20 to 30. In `float64` the same run takes about five minutes, with a step size of about `6e-2`, roughly 20 leapfrog steps per sample, and an effective sample size in the thousands.
+For Hamiltonian Monte Carlo the difference was not a matter of a few digits. In `7_OkadaWrapper_Bayesian_demo.ipynb`, measured before the `float32` accuracy improvements reflected in Remark 4 and not re-measured since, NUTS run in `float32` adapted its step size down to about `1e-7` and hit the maximum tree depth (1023 leapfrog steps) on every sample: rounding errors in the gradient and in the energy prevented it from integrating a usable trajectory. 10,000 samples took two hours and gave an effective sample size of only 20 to 30. In `float64` the same run takes about five minutes, with a step size of about `6e-2`, roughly 20 leapfrog steps per sample, and an effective sample size in the thousands.
 
 `OkadaWrapper` accepts plain Python numbers and numpy arrays as well as JAX arrays; they are cast to one floating dtype and placed on the same device as the rest of the inputs.
 
@@ -160,18 +160,18 @@ For example,
 
 ## Remark 4: Precision
 
-In `float32`, the displacements differ from `float64` by up to around 0.2% on a large fault and the gradients are good to three or four digits, which may be acceptable alongside neural network models. `float64` is recommended when precise gradients are required (e.g., gradient-based optimization), for small faults far from the stations, and for shallow faults (see below).
+In `float32`, the displacements differ from `float64` by about $3 \times 10^{-6}$ and their derivatives with respect to the source parameters by up to about $2 \times 10^{-5}$ for the fault in `6_OkadaWrapper_optimization.ipynb` (218 km × 46 km, 625 stations), both relative to the largest value of each component, which may be acceptable alongside neural network models. `float64` is recommended when precise gradients are required (e.g., gradient-based optimization), for small faults far from the stations, for nearly vertical faults, and for shallow faults (see below).
 
 
 ### Small faults far from the stations
 
-The displacement due to a rectangular fault is a sum of four terms, one for each corner of the fault. When the fault is small compared with its distance to the stations, these terms nearly cancel, and the `float32` error grows as the fault gets smaller. The largest `float32` error, relative to the largest displacement, for a fault dipping 20° and stations on a 600 km × 600 km grid:
+The displacement due to a rectangular fault is a sum of four terms, one for each corner of the fault. When the fault is small compared with its distance to the stations, these terms nearly cancel, and the `float32` error grows as the fault gets smaller. It also grows as the fault approaches vertical (see the next section). The largest `float32` error, relative to the largest displacement, for stations on a 600 km × 600 km grid (5 km spacing):
 
-| Fault (length × width, depth) | Error |
-|-|-|
-| 100 km × 50 km, 5 km | 0.04% |
-| 5 km × 5 km, 20 km | 0.1% |
-| 1 km × 1 km, 30 km | 3% |
+| Fault (length × width, depth) | Error, dip 20° | Error, dip 80° |
+|-|-|-|
+| 100 km × 50 km, 5 km | 0.0001% | 0.0003% |
+| 5 km × 5 km, 20 km | 0.001% | 0.01% |
+| 1 km × 1 km, 30 km | 0.06% | 0.7% |
 
 **Use `float64` for slip inversions with many small patches.**
 
@@ -186,12 +186,24 @@ This rarely matters in practice: HMC and NUTS still sample the correct posterior
 - Evaluate the inclined-fault formulae at two rotations, $\delta$ and $2\delta$, and use the gradient of $2S(\delta) - S(2\delta)$ (Richardson extrapolation). This makes the gradients accurate to about $10^{-6}$, but it was not adopted because it costs 10-30% more on every evaluation, whatever the dip.
 - Take the derivatives other than the one with respect to `dip` from the formula that computes the value. They become exact at dip = 90°, but are less accurate than the above at, e.g., 89.9999°.
 
+**In `float32`, the displacements themselves break down close to vertical**, roughly as $1/\cos^2(\text{dip})$: on the grid of the previous section, the error for the 100 km × 50 km fault is 0.1% at dip = 89.5°, 2% at 89.9° and 200% at 89.99°, and the 5 km × 5 km fault is wrong by more than its own displacement already at 89.9°. `OkadaWrapper` does not protect against this; calling `SRECTF` or `DC3D` directly gives errors of the same size. Only $|\cos(\text{dip})| < 10^{-6}$, where the formulae for a vertical fault are used (including dip = 90° itself), is accurate. **Use `float64` for nearly vertical faults.**
+
 
 ### Faults that reach the surface
 
 When `depth = 0` (`fault_origin="topleft"`), i.e., the upper edge of the fault reaches the surface, the displacement at points on the fault trace is finite, but the gradient is not (typically `NaN`). To avoid issues with gradients, we set the output at such points to exactly zero and report them with `IRET = 1` (`okada.compute(..., return_iret=True)` returns `(out, iret)`).
 
-In practice, this issue occurs within a finite-width zone around the trace. When computing displacements on a dense grid (e.g., seafloor displacement for tsunami simulations), some grid points may fall within this zone. The width of the zone depends on machine epsilon (and hence on the dtype). For `float64`, the width is on the order of nanometers, so this problem is practically negligible. For `float32`, however, the width is on the order of meters, meaning that some grid points may return zero displacement despite the true value being finite. Therefore, **`float64` is recommended for faults that may reach the surface.**
+In practice, this issue occurs within a finite-width zone around the trace. When computing displacements on a dense grid (e.g., seafloor displacement for tsunami simulations), some grid points may fall within this zone. The width of the zone depends on machine epsilon (and hence on the dtype). For `float64`, the width is on the order of nanometers, so this problem is practically negligible. For `float32`, however, the width is on the order of meters, meaning that some grid points may return zero displacement despite the true value being finite.
+
+In `float32`, just outside this zone, up to about $2 \times 10^{-5}$ times the size of the fault from the trace (about 2 m for a 100 km fault), a station can lose track of which side of the fault it is on. Its displacement is then wrong by up to the order of the slip (0.8 × slip in our tests), and it is not flagged (`IRET = 0`). The same happens with `DC3D` at stations at depth this close to the fault plane. In `float64` this zone, too, is only nanometers wide. Therefore, **`float64` is recommended for faults that may reach the surface.**
+
+
+### Stations on the extension of a fault edge
+
+These limitations apply in `float64` as well.
+
+- Gradients are correct exactly on the extension of a fault edge (e.g., the along-strike extension of a surface trace) and at a distance from it, but at distances of about $10^{-13}$ to $10^{-10}$ times the size of the fault, rounding errors are amplified and the gradients lose digits. Relative to the largest gradient among nearby stations the error stayed below 1% in our tests, but at a station far from the fault, where the gradients themselves are small, it can be as large as the gradient.
+- The Hessian with respect to the station coordinates is finite but wrong at stations that lie in the plane of the fault (or its continuation) level with one of its ends along strike ($\xi = q = 0$): the mixed second derivative along and across strike is wrong by order one, and so is every component of the Hessian in `x, y` that contains it. The gradients there are correct.
 
 
 
@@ -213,6 +225,28 @@ The first call compiles, which takes a few seconds; later calls with the same ar
 This covers the JAX implementation in this repository and not the original NIED programs.
 
 ## Version history
+
+### 0.2.2
+
+- **Displacement fixes**
+  - Displacements and strains were wrong near the along-strike extension of the upper or lower edge of a rectangular fault. For a fault that reaches the surface, this is the trace and its extension. The error was up to about 0.3 × slip. In `float64` only stations within about a centimeter of that line were affected (100 km fault), but in `float32` the zone was meters to hundreds of meters wide, and it also reached stations far along strike from a shallow buried fault. Two causes, both fixed:
+    - $R + \xi$ and $R + \eta$ lose all their digits there. They are now computed as $(\eta^2 + q^2)/(R - \xi)$ for $\xi < 0$, and likewise for $\eta$.
+    - Some terms diverge at each corner of the fault and cancel between corners. They were set to zero corner by corner, each with its own threshold, so one could be dropped while its partner was kept. All four corners now share one threshold.
+  - With `z` given (`DC3D`), stations at the surface within about 1 mm (`float64`) or 20 m (`float32`) of the trace of a fault that reaches the surface could return `NaN` or `inf` without being reported as singular. The same two changes were made there.
+  - Under `jax.jit` on the CPU with `compute_strain=True`, the displacements could be off by up to 1/8 of the slip where the two arguments of an arctangent are equal in size, typically along the line of the trace of a fault that reaches the surface and dips at exactly 45°. This was introduced in 0.2.1: the compiled code evaluated one comparison twice, and the two results could disagree by rounding.
+- **Gradient fixes**
+  - At stations in the plane of the fault (or its continuation) level with one of its ends along strike ($\xi = q = 0$), reverse-mode differentiation (`jax.grad`) returned `NaN`, and forward-mode differentiation, which `OkadaWrapper.gradient` uses, returned a wrong value without warning. A term linear in $\xi$ was missing from the derivative. Both modes are now correct, also for stations within rounding error of such a point.
+  - Without `z` (`SRECTF`), gradients at stations exactly on the along-strike extension of a surface trace were wrong by 10% or more. Fixed.
+- **`float32` accuracy**
+  - As a result of the displacement fixes, `float32` is much closer to `float64` than before: for the fault in `6_OkadaWrapper_optimization.ipynb` the largest difference in the displacements fell from about 0.2% to about $3 \times 10^{-6}$. The numbers in Remark 4 were measured again.
+- **Known limitations, now documented in Remark 4**
+  - In `float32`, the displacements break down for nearly vertical faults (a few percent at dip = 89.9° and worse closer to 90°, for a 100 km fault). dip = 90° itself is accurate.
+  - In `float32`, a station within about $2 \times 10^{-5}$ times the size of the fault from a surface trace (2 m for a 100 km fault) can be placed on the wrong side of the fault, without being reported as singular.
+  - Gradients lose digits at distances of about $10^{-13}$ to $10^{-10}$ times the size of the fault from the extension of a fault edge. They are correct exactly on it and further away.
+  - The Hessian with respect to the station coordinates is finite but wrong at $\xi = q = 0$. It was `NaN` before, so this is now harder to notice.
+- **Performance**
+  - A jit-compiled evaluation of the displacements and their gradient is about 10 to 20% slower at 625 stations (3% at 40,000 stations); with strains, 1 to 8%.
+- **Added tests** for the fixes above. Agreement with the original FORTRAN output is unchanged within its tolerance of $10^{-9}$; the tolerance of the GPU–CPU comparison was relaxed from $10^{-11}$ to $10^{-10}$.
 
 ### 0.2.1
 

@@ -257,6 +257,22 @@ def test_scalar_coordinates_are_accepted(okada, device):
     assert all(t.ndim == 0 for t in out)
 
 
+@pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
+def test_integer_coordinates_do_not_truncate_float_parameters(okada, device, with_z):
+    """Integer coordinates must not fix the working dtype for everyone, or
+    `depth=6.5, dip=57.3` would be cast to 6 and 57 (OkadaTorch had this bug).
+    Python floats, numpy scalars and 0-d numpy arrays are all cast, not promoted."""
+    floats = {k: jnp.round(v) for k, v in make_coords(device, with_z=with_z).items()}
+    ints = {k: v.astype(jnp.int32) for k, v in floats.items()}
+    p = {k: float(v) for k, v in make_params(device, dip=57.3).items()}
+    for params in (p, {**{k: np.float64(v) for k, v in p.items()},
+                       "depth": np.array(p["depth"])}):
+        got = okada.compute(ints, params, compute_strain=True)
+        ref = okada.compute(floats, params, compute_strain=True)
+        assert all(t.dtype == floats["x"].dtype for t in got)
+        assert all(bool(jnp.array_equal(a, b)) for a, b in zip(got, ref))
+
+
 # ---------------------------------------------------------------------------
 # C-5: the tensile and isotropic source components
 # ---------------------------------------------------------------------------
