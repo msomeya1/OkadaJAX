@@ -23,6 +23,37 @@ CASES = [(name, tag) for name in ("SPOINT", "SRECTF", "DC3D0", "DC3D")
 NARGS = {"SPOINT": 9, "SRECTF": 11, "DC3D0": 10, "DC3D": 13}
 
 
+# Column of DIP (degrees) in the 1992 argument rows.
+DIP_COLUMN = {"DC3D0": 5, "DC3D": 5}
+EPS_DIP_FORTRAN = 1e-6
+
+
+def _as_fortran_dip(name, args):
+    """`args` with the dip the FORTRAN actually computed with.
+
+    DCCON0 (okada1992.f) rounds |cos(dip)| < 1e-6 to a vertical fault
+    (CD = 0, SD = +-1); OkadaJAX does not round, its formulae holding at and
+    next to cos(dip) = 0.  On those rows the reference is therefore the value
+    at the vertical dip, which differs from the value at the given dip (e.g.
+    89.9999999 degrees, |cos(dip)| = 1.7e-9) by O(cos(dip)) -- or, next to a
+    singular line, by a different IRET.  So those rows are given the vertical
+    dip, +-90 degrees after the sign of sin(dip), and compared to the same
+    tolerance.  The 1985 routines take SD, CD directly and test CD == 0
+    exactly, so their rows need nothing.  Returns (args, number of rows
+    changed).
+    """
+    if name not in DIP_COLUMN:
+        return args, 0
+    args = np.array(args, dtype=float)
+    dip = args[:, DIP_COLUMN[name]]
+    cd = np.abs(np.cos(np.deg2rad(dip)))
+    snapped = (cd > 0.0) & (cd < EPS_DIP_FORTRAN)
+    vertical = np.where(np.sin(np.deg2rad(dip)) > 0.0, 90.0, -90.0)
+    changed = snapped & (dip != vertical)
+    args[snapped, DIP_COLUMN[name]] = vertical[snapped]
+    return args, int(changed.sum())
+
+
 def _kernel(name, strain):
     """Each kernel compiled once and reused for every row."""
     if name == "SPOINT":
@@ -51,6 +82,7 @@ def test_matches_original_fortran(fortran_golden, name, tag):
     cpu = jax.devices("cpu")[0]
     key = f"{name}_{tag}"
     args, ref, iret = (fortran_golden[key + s] for s in ("_args", "_out", "_iret"))
+    args, _ = _as_fortran_dip(name, args)
     usable = (iret == 0) & np.isfinite(ref).all(axis=1)
     assert usable.sum() > 0.8 * len(args), "golden data looks degenerate"
 
@@ -109,8 +141,8 @@ def test_iret_flags_agree_with_fortran(fortran_golden):
         fn = _iret_kernel(name)
         for tag in ("regular", "degenerate"):
             key = f"{name}_{tag}"
-            got = np.array([int(_run(fn, name, row, cpu)[0])
-                            for row in fortran_golden[key + "_args"]])
+            args, _ = _as_fortran_dip(name, fortran_golden[key + "_args"])
+            got = np.array([int(_run(fn, name, row, cpu)[0]) for row in args])
             ref = fortran_golden[key + "_iret"]
             mism = np.flatnonzero(got != ref)
             assert mism.size == 0, (f"{key}: IRET differs on {mism.size} cases, first at "

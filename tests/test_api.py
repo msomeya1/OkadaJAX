@@ -339,3 +339,304 @@ def test_inflation_is_rejected_where_no_kernel_supports_it(okada, device):
     with pytest.raises(ValueError, match="requires 'z'"):
         okada.compute(make_coords(device),
                       dict(make_params(device, rect=False), inflation=infl), compute_strain=False)
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: scalar parameters
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("shape", [(1,), (3,), (2, 1)])
+def test_non_scalar_parameters_are_rejected(okada, device, shape):
+    """A (N,) parameter used to pair station i with source i without a word,
+    and a (2, 1) one changed the shape of the output."""
+    params = make_params(device)
+    params["depth"] = jnp.broadcast_to(params["depth"], shape)
+    with pytest.raises(ValueError, match="scalar") as exc:
+        okada.compute(make_coords(device, n=3), params, compute_strain=False)
+    assert "depth" in str(exc.value) and "jax.vmap" in str(exc.value)
+
+
+def test_non_scalar_python_and_numpy_parameters_are_rejected(okada, device):
+    for value in ([6.5, 7.0], np.array([6.5, 7.0])):
+        params = dict(make_params(device), depth=value)
+        with pytest.raises(ValueError, match="scalar"):
+            okada.compute(make_coords(device, n=3), params, compute_strain=False)
+
+
+@pytest.mark.parametrize("method", ["gradient", "hessian"])
+def test_gradient_and_hessian_reject_non_scalar_parameters(okada, device, method):
+    params = make_params(device)
+    params["dip"] = params["dip"].reshape(1)
+    kw = {"gradient": dict(arg="depth"), "hessian": dict(arg1="depth", arg2="dip")}
+    with pytest.raises(ValueError, match="scalar"):
+        getattr(okada, method)(make_coords(device, n=3), params,
+                               compute_strain=False, **kw[method])
+
+
+def test_non_scalar_parameters_are_rejected_under_jit(okada, device):
+    """The check is on the static shape, so it fires at trace time."""
+    coords = {"x": put([10.0], device), "y": put([-20.0], device)}
+    params = dict(make_params(device), depth=put([6.5, 7.0], device))
+    with pytest.raises(ValueError, match="scalar"):
+        jax.jit(lambda p: okada.compute(coords, p, compute_strain=False))(params)
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: a traced Poisson's ratio
+# ---------------------------------------------------------------------------
+def _two_stations(device, with_z):
+    coords = {"x": put([10.0, -35.0], device), "y": put([-20.0, 42.0], device)}
+    if with_z:
+        coords["z"] = put([-3.0, 0.0], device)
+    return coords
+
+
+def _sum_of_outputs(okada, coords, params, nu, strain=True):
+    out = okada.compute(coords, params, compute_strain=strain, nu=nu)
+    return sum(jnp.sum(o * (1.0 + 0.1 * i)) for i, o in enumerate(out))
+
+
+@pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
+def test_nu_can_be_differentiated(okada, device, with_z):
+    """float(nu) used to raise ConcretizationTypeError under jax.grad.  With
+    strains, so that the surface-only uzz = -(uxx + uyy) nu / (1 - nu) is in."""
+    coords, params = _two_stations(device, with_z), make_params(device)
+    g = jax.grad(lambda nu: _sum_of_outputs(okada, coords, params, nu))(0.25)
+    h = 1e-6
+    fd = (float(_sum_of_outputs(okada, coords, params, 0.25 + h))
+          - float(_sum_of_outputs(okada, coords, params, 0.25 - h))) / (2 * h)
+    assert abs(float(g) - fd) <= 1e-5 * abs(fd)
+
+
+def test_nu_can_be_a_vmap_batch_dimension(okada, device):
+    coords, params = _two_stations(device, True), make_params(device)
+    nus = put([0.2, 0.25, 0.3], device)
+    out = jax.vmap(lambda nu: jnp.stack(okada.compute(coords, params, nu=nu)))(nus)
+    for i, nu in enumerate([0.2, 0.25, 0.3]):
+        ref = jnp.stack(okada.compute(coords, params, nu=nu))
+        assert bool(jnp.allclose(out[i], ref, rtol=1e-13, atol=1e-18))
+
+
+def test_nu_can_be_a_jit_argument(okada, device):
+    coords, params = _two_stations(device, False), make_params(device)
+    f = jax.jit(lambda nu: jnp.stack(okada.compute(coords, params,
+                                                   compute_strain=False, nu=nu)))
+    for nu in (0.25, 0.3):
+        ref = jnp.stack(okada.compute(coords, params, compute_strain=False, nu=nu))
+        assert bool(jnp.allclose(f(nu), ref, rtol=1e-12, atol=1e-18))
+    f(0.6)   # documented: a traced nu is not range-checked
+
+
+def test_a_concrete_array_nu_is_still_checked(okada, device):
+    with pytest.raises(ValueError, match="Poisson"):
+        okada.compute(make_coords(device, n=3), make_params(device),
+                      compute_strain=False, nu=put(0.6, device))
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: device placement without jax.core.Tracer
+# ---------------------------------------------------------------------------
+def test_python_number_parameters_with_traced_coordinates(okada, device):
+    """Only tracers supply a device here; `_concrete_device` must skip them."""
+    params = {k: float(v) for k, v in make_params(device).items()}
+    f = jax.jit(lambda x, y: okada.compute({"x": x, "y": y}, params,
+                                           compute_strain=False)[2])
+    x, y = put([10.0, -35.0], device), put([-20.0, 42.0], device)
+    ref = okada.compute({"x": x, "y": y}, params, compute_strain=False)[2]
+    got = f(x, y)
+    assert got.devices() == {device}
+    assert bool(jnp.allclose(got, ref, rtol=1e-12, atol=1e-18))
+
+
+def test_concrete_parameters_behind_a_traced_coordinate(okada, device):
+    """The first input is a tracer, the later ones concrete arrays."""
+    params = dict(make_params(device), slip=5.62)   # one Python number among them
+    f = jax.jit(lambda x: okada.compute({"x": x, "y": x}, params,
+                                        compute_strain=False)[0])
+    x = put([10.0, -35.0], device)
+    ref = okada.compute({"x": x, "y": x}, params, compute_strain=False)[0]
+    assert bool(jnp.allclose(f(x), ref, rtol=1e-12, atol=1e-18))
+
+
+def test_concrete_device_skips_tracers():
+    from OkadaJAX.okadawrapper import _concrete_device
+    cpu = jax.devices("cpu")[0]
+    a = jax.device_put(jnp.ones(2), cpu)
+    assert _concrete_device([1.0, a]) == cpu
+    assert _concrete_device([]) is None
+    seen = []
+    jax.jit(lambda t: seen.append(_concrete_device([t])) or t)(a)
+    jax.jit(lambda t: seen.append(_concrete_device([t, a])) or t)(a)
+    assert seen == [None, cpu]
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: mixed coordinate x parameter derivatives come from gradient()
+# ---------------------------------------------------------------------------
+def test_mixed_coordinate_parameter_derivatives_come_from_gradient(okada, device):
+    coords, params = _two_stations(device, True), make_params(device)
+    got = jnp.stack(okada.gradient(coords, params, "depth", compute_strain=True)[3:6])
+    h = 1e-5 * 6.5
+
+    def u_x(v):
+        return jnp.stack(okada.gradient(coords, dict(params, depth=put(v, device)),
+                                        "x", compute_strain=False))
+
+    fd = (u_x(6.5 + h) - u_x(6.5 - h)) / (2 * h)
+    assert bool(jnp.allclose(got, fd, rtol=1e-5, atol=1e-5 * float(jnp.max(jnp.abs(fd)))))
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: a source above the surface is flagged with IRET = 2
+# ---------------------------------------------------------------------------
+def _stations_with_epicentre(device, with_z):
+    """One station exactly above (x_fault, y_fault) = (3, -11), where a source
+    above the surface used to give NaN with IRET = 0."""
+    coords = {"x": put([3.0, 50.0, -20.0, 3.0], device),
+              "y": put([-11.0, 30.0, 40.0, -60.0], device)}
+    if with_z:
+        coords["z"] = put([0.0, -1.0, -3.0, 0.0], device)
+    return coords
+
+
+ABOVE_SURFACE_CASES = {
+    # name: (rect, fault_origin, overrides)
+    "point":            (False, "topleft", dict(depth=-1.0)),
+    "rect-topleft":     (True,  "topleft", dict(depth=-2.0)),
+    "rect-center":      (True,  "center",  dict(depth=10.0)),   # top at 10 - 23 sin 57
+    "rect-negative-sd": (True,  "topleft", dict(depth=5.0, dip=-57.0)),  # "lower" edge up
+}
+
+
+@pytest.mark.parametrize("case", sorted(ABOVE_SURFACE_CASES))
+@pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
+def test_source_above_the_surface_is_flagged(okada, device, case, with_z):
+    rect, origin, over = ABOVE_SURFACE_CASES[case]
+    coords = _stations_with_epicentre(device, with_z)
+    params = make_params(device, rect=rect, **over)
+    out, iret = okada.compute(coords, params, compute_strain=True,
+                              fault_origin=origin, return_iret=True)
+    assert bool(jnp.all(iret == 2)), iret
+    assert all(bool(jnp.all(u == 0.0)) for u in out)
+    plain = okada.compute(coords, params, compute_strain=False, fault_origin=origin)
+    assert all(bool(jnp.all(u == 0.0)) for u in plain)
+    # NaN must not leak into the gradient from the discarded computation
+    grads = jax.grad(lambda p: sum(jnp.sum(u) for u in okada.compute(
+        coords, p, compute_strain=True, fault_origin=origin)))(params)
+    for k, g in grads.items():
+        assert bool(jnp.isfinite(g)) and float(g) == 0.0, k
+
+
+@pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
+def test_a_fault_that_just_reaches_the_surface_is_computed(okada, device, with_z):
+    """Top edge at z = 0 exactly (topleft, depth = 0), or up to rounding
+    (center, depth = width/2 * sin(dip)), is computed as before."""
+    coords = make_coords(device, with_z=with_z, n=3)
+    width = 46.0
+    for dip in (5.0, 26.9, 41.5, 63.4, 85.3):
+        for origin, depth in (("topleft", 0.0),
+                              ("center", width / 2 * np.sin(np.radians(dip)))):
+            params = make_params(device, dip=dip, depth=float(depth), width=width)
+            out, iret = okada.compute(coords, params, compute_strain=False,
+                                      fault_origin=origin, return_iret=True)
+            assert not bool(jnp.any(iret == 2)), (dip, origin)
+            assert any(bool(jnp.any(u != 0.0)) for u in out)
+
+
+def test_a_point_source_at_zero_depth_is_not_flagged(okada, device):
+    _, iret = okada.compute(make_coords(device, with_z=True, n=3),
+                            make_params(device, rect=False, depth=0.0),
+                            compute_strain=False, return_iret=True)
+    assert not bool(jnp.any(iret == 2))
+
+
+def test_above_surface_sources_in_a_vmap_batch_are_zeroed_individually(okada, device):
+    coords = _stations_with_epicentre(device, with_z=True)
+    base = make_params(device, rect=False)
+    depths = put([-1.0, 5.0, -2.0, 8.0], device)
+
+    def one(d):
+        out, iret = okada.compute(coords, dict(base, depth=d), compute_strain=True,
+                                  return_iret=True)
+        return jnp.stack(out), iret
+
+    out, iret = jax.vmap(one)(depths)
+    for i, d in enumerate([-1.0, 5.0, -2.0, 8.0]):
+        if d < 0:
+            assert bool(jnp.all(iret[i] == 2)) and bool(jnp.all(out[i] == 0.0))
+        else:
+            ref, ref_iret = one(depths[i])
+            assert bool(jnp.array_equal(iret[i], ref_iret))
+            assert bool(jnp.allclose(out[i], ref, rtol=1e-13, atol=1e-18))
+
+
+def test_above_surface_flag_traces_under_jit(okada, device):
+    coords = _stations_with_epicentre(device, with_z=False)
+    params = make_params(device, rect=False)
+    f = jax.jit(lambda d: okada.compute(coords, dict(params, depth=d),
+                                        compute_strain=False, return_iret=True))
+    out, iret = f(-1.0)
+    assert bool(jnp.all(iret == 2)) and all(bool(jnp.all(u == 0.0)) for u in out)
+    out, iret = f(6.5)
+    assert not bool(jnp.any(iret == 2))
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0: only float32 and float64 are computed in
+# ---------------------------------------------------------------------------
+# float16 and bfloat16 lose too many digits for these formulae, and complex
+# input is not meaningful.  They are refused with a ValueError naming the
+# input, rather than promoted.  Integer and boolean inputs are still promoted.
+UNSUPPORTED_DTYPES = [jnp.float16, jnp.bfloat16, jnp.complex64, jnp.complex128]
+
+
+@pytest.mark.parametrize("dtype", UNSUPPORTED_DTYPES, ids=lambda d: jnp.dtype(d).name)
+@pytest.mark.parametrize("where", ["coords", "params"])
+def test_unsupported_dtypes_are_rejected(okada, device, dtype, where):
+    coords, params = make_coords(device), make_params(device)
+    if where == "coords":
+        coords["y"] = coords["y"].astype(dtype)
+        label = "coords['y']"
+    else:
+        params["dip"] = params["dip"].astype(dtype)
+        label = "params['dip']"
+    with pytest.raises(ValueError, match="float32 or float64") as e:
+        okada.compute(coords, params)
+    assert label in str(e.value) and jnp.dtype(dtype).name in str(e.value)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.complex128], ids=lambda d: np.dtype(d).name)
+def test_unsupported_numpy_dtypes_are_rejected(okada, device, dtype):
+    coords, params = make_coords(device), make_params(device)
+    coords["x"] = np.asarray(coords["x"]).astype(dtype)
+    with pytest.raises(ValueError, match=r"coords\['x'\]"):
+        okada.compute(coords, params)
+
+
+def test_a_complex_python_number_is_rejected(okada, device):
+    coords, params = make_coords(device), make_params(device)
+    params["rake"] = 30.0 + 1.0j
+    with pytest.raises(ValueError, match=r"params\['rake'\]"):
+        okada.compute(coords, params)
+
+
+def test_unsupported_dtypes_are_rejected_under_jit(okada, device):
+    coords, params = make_coords(device), make_params(device)
+    with pytest.raises(ValueError, match="float32 or float64"):
+        jax.jit(lambda y: okada.compute(dict(coords, y=y), params)[0])(
+            coords["y"].astype(jnp.bfloat16))
+
+
+@pytest.mark.parametrize("dtype", [jnp.int32, jnp.bool_], ids=lambda d: jnp.dtype(d).name)
+def test_integer_and_boolean_inputs_are_still_promoted(okada, device, dtype):
+    coords, params = make_coords(device), make_params(device)
+    params["opening"] = put(1, device, dtype)
+    out = okada.compute(coords, params, compute_strain=False)
+    assert all(t.dtype == jnp.float64 for t in out) and finite(out)
+
+
+def test_the_float32_warning_names_float32(okada, device):
+    coords = make_coords(device, dtype=jnp.float32)
+    params = make_params(device, dtype=jnp.float32)
+    with pytest.warns(UserWarning, match="running in float32") as w:
+        okada.compute(coords, params, compute_strain=False)
+    assert not any("float16" in str(m.message) or "bfloat16" in str(m.message) for m in w)

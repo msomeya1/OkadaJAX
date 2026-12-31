@@ -24,10 +24,14 @@ NAMES12 = "ux uy uz uxx uyx uzx uxy uyy uzy uxz uyz uzz".split()
 @pytest.mark.parametrize("origin", ["topleft", "center"])
 def test_surface_1985_matches_depth_1992_at_z0(okada, device, rect, origin):
     coords = make_coords(device)
-    params = make_params(device, rect=rect)
+    # make_params' rectangle, centred at 6.5 km depth, would reach 12.8 km above
+    # the surface and be flagged (IRET = 2, all zero) -- a vacuous comparison.
+    over = dict(depth=30.0) if (rect and origin == "center") else {}
+    params = make_params(device, rect=rect, **over)
     coords_z = dict(coords, z=jnp.zeros_like(coords["x"]))
     a = okada.compute(coords, params, compute_strain=True, fault_origin=origin)
     b = okada.compute(coords_z, params, compute_strain=True, fault_origin=origin)
+    assert any(bool(jnp.any(u != 0.0)) for u in a)
     for n, u, v in zip(NAMES12, a, b):
         err = rel_err(u, v).max()
         assert err < TOL_1985_VS_1992, f"{n}: 1985 vs 1992 differ by {err:.3e}"
@@ -114,21 +118,6 @@ def test_wrapper_agrees_with_okadatorch(okada, wrapper_golden, device):
         got = np.asarray(jnp.stack(okada.compute(coords, params, **kw)))
         err = rel_err(got, wrapper_golden[name]).max()
         assert err < 1e-11, f"{name}: differs from OkadaTorch by {err:.3e}"
-
-
-def test_surrogate_gradient_does_not_perturb_the_value():
-    """A-3 uses a straight-through estimator near a vertical fault.  It must be
-    bit-exact in the forward direction -- including after XLA's algebraic
-    simplifier has seen `s - stop_gradient(s)`."""
-    from OkadaJAX.utils import _surrogate_grad
-    value = jnp.asarray([1.0, 2.5, -3.75e-8])
-    surrogate = jnp.asarray([1e9, -4e7, 6.0])
-    use = jnp.asarray([True, True, False])
-    for f in (lambda s: _surrogate_grad(use, value, s),
-              jax.jit(lambda s: _surrogate_grad(use, value, s))):
-        assert bool(jnp.all(f(surrogate) == value)), "the estimator changed the value"
-        g = jax.grad(lambda s: jnp.sum(f(s)))(surrogate)
-        assert g.tolist() == [1.0, 1.0, 0.0]
 
 
 # ---------------------------------------------------------------------------

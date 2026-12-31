@@ -19,7 +19,8 @@ def SPOINT(ALP, X, Y, D, SD, CD, DISL1, DISL2, DISL3, compute_strain=True,
         Source depth.
     SD, CD : float or JAX array
         Sine, cosine of dip-angle. 
-        (CD=0.0, SD=+/-1.0 should be given for vertical fault.)
+        (Unlike the FORTRAN, no exact CD=0.0, SD=+/-1.0 is needed for a
+        vertical fault: the formulae hold at and next to cos(dip) = 0.)
     DISL1, DISL2, DISL3 : float or JAX array
         Strike-, dip- and tensile-dislocation.
     compute_strain : bool, default True
@@ -189,7 +190,8 @@ def SRECTF(ALP, X, Y, DEP, AL, AW, SD, CD, DISL1, DISL2, DISL3, compute_strain=T
         Length and width of fault.
     SD, CD : float or JAX array
         Sin, Cosine of dip-angle. 
-        (CD=0.0, SD=+/-1.0 should be given for vertical fault.)
+        (Unlike the FORTRAN, no exact CD=0.0, SD=+/-1.0 is needed for a
+        vertical fault: the formulae hold at and next to cos(dip) = 0.)
     DISL1, DISL2, DISL3 : float or JAX array
         Strike-, dip- and tensile-dislocation.
     compute_strain : bool, default True

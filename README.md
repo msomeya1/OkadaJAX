@@ -90,10 +90,27 @@ The functions and `OkadaWrapper` have the same interface as in `OkadaTorch`, wit
 - `DC3D0` and `DC3D`: [OkadaTorch docs/Okada1992.md](https://github.com/msomeya1/OkadaTorch/blob/main/docs/Okada1992.md)
 - `OkadaWrapper`: [OkadaTorch docs/OkadaWrapper.md](https://github.com/msomeya1/OkadaTorch/blob/main/docs/OkadaWrapper.md)
 
+Mixed second derivatives, once by a station coordinate and once by a source parameter, are obtained with `gradient(coords, params, arg=<parameter>, compute_strain=True)` (see `OkadaWrapper.hessian` in the `OkadaWrapper` documentation).
+
 The example notebooks `1_*.ipynb` to `7_*.ipynb` cover the same ground for `OkadaJAX`.
 
 
 
+## Differences from the original formulae
+
+`SPOINT`, `SRECTF`, `DC3D0` and `DC3D` are essentially faithful ports of the original FORTRAN subroutines. They depart from the original implementation in the points listed below, so that the gradients are computed correctly and the results in `float32` are as accurate as possible.
+Away from the cases listed here the outputs agree with the original programs to rounding error; this is tested against reference output of the FORTRAN programs to a tolerance of $10^{-9}$.
+
+1. **No separate formulae for vertical faults (0.3.0).** Okada's formulae for a rectangular fault contain terms proportional to $1/\cos\delta$, where $\delta$ is the dip, so the original `SRECTF` and `DC3D` switch to a separate set of formulae when the fault is vertical. This gives the correct values, but it does not suit automatic differentiation: the formulae for a vertical fault do not contain $\delta$, so they give no derivative with respect to `dip`, and close to vertical the general formulae lose accuracy in `float32` and in the derivatives. Here these terms are evaluated from algebraically equivalent expressions that never divide by $\cos\delta$. One set of formulae covers every dip, and at $\cos\delta = 0$ it reduces to Okada's formulae for a vertical fault. The derivation of the expressions is given in [OkadaTorch docs/NearVerticalFaults.md](https://github.com/msomeya1/OkadaTorch/blob/main/docs/NearVerticalFaults.md). See also [Remark 4](#nearly-vertical-faults).
+2. **$\cos\delta$ is not rounded to zero (0.3.0).** The original `DC3D0` and `DC3D` replace $\cos\delta$ by 0 and $\sin\delta$ by ±1 when $|\cos\delta| < 10^{-6}$, and up to version 0.2.2 `OkadaWrapper` did the same. With the expressions above this is unnecessary, and it made the outputs discontinuous in `dip`. For dips within $10^{-6}$ rad of vertical (but not exactly vertical) the outputs therefore differ from the original programs, and from version 0.2.2, by the order of $|\cos\delta|$ in relative terms, which is the error of the rounding.
+3. **$R + \xi$ and $R + \eta$ without cancellation (0.2.2).** For $\xi < 0$, $R + \xi$ is computed as $(\eta^2 + q^2)/(R - \xi)$, and likewise $R + \eta$ as $(\xi^2 + q^2)/(R - \eta)$ for $\eta < 0$. The two forms are identical in exact arithmetic; the original one loses all digits near the extension of a fault edge.
+4. **One threshold for all four corners (0.2.2), relative to the size of the fault (0.2.0).** Terms that diverge on the extension of a fault edge and cancel between corners are set to zero there, as in the original, but with a threshold shared by the four corners and proportional to the machine epsilon and the fault dimensions. The original uses a separate test at each corner and absolute tolerances, so one corner could drop a term that its partner kept, and the result depended on the unit of length.
+5. **All three dislocation components are always evaluated (0.2.0).** The original skips the strike-slip, dip-slip or tensile block when its dislocation is zero. The skipped block also carries the derivative with respect to that dislocation, so skipping it gave wrong gradients at `slip = 0` or `rake = 0`.
+6. **Arctangents with a vanishing denominator (0.2.1).** $\arctan(a/b)$ is set to zero where $b = 0$, as in the original, but its derivative there is finite and is now computed through $\arctan(u) = \mathrm{sign}(u)\,\pi/2 - \arctan(1/u)$.
+7. **Singular stations (0.2.0).** At stations on a fault edge the output is exactly zero and `IRET` reports them, as in `DC3D`; `SRECTF` and `SPOINT` use the same test, which the 1985 programs did not have.
+8. **Sources above the surface (0.3.0).** `OkadaWrapper` returns zero with `IRET = 2` at every station when any part of the source lies above the surface. The original programs, and the low-level functions here, evaluate the formulae regardless, which gives meaningless values and `NaN` at isolated stations.
+
+Items 3 to 8 change the result only at or next to singular stations, for sources above the surface, and in the derivatives. Items 1 and 2 change it only where the original programs lose accuracy.
 
 
 ## Remark 1: float64 must be enabled
@@ -105,7 +122,7 @@ import jax
 jax.config.update("jax_enable_x64", True)
 ```
 
-`OkadaJAX` does not do this for you, because it changes the behaviour of every JAX computation in the process. A warning is displayed if `OkadaJAX` runs in `float32` or lower precision; see Remark 4 for what that costs.
+`OkadaJAX` does not do this for you, because it changes the behaviour of every JAX computation in the process. A warning is displayed if `OkadaJAX` runs in `float32`; see Remark 4 for what that costs.
 
 For Hamiltonian Monte Carlo the difference was not a matter of a few digits. In `7_OkadaWrapper_Bayesian_demo.ipynb`, measured before the `float32` accuracy improvements reflected in Remark 4 and not re-measured since, NUTS run in `float32` adapted its step size down to about `1e-7` and hit the maximum tree depth (1023 leapfrog steps) on every sample: rounding errors in the gradient and in the energy prevented it from integrating a usable trajectory. 10,000 samples took two hours and gave an effective sample size of only 20 to 30. In `float64` the same run takes about five minutes, with a step size of about `6e-2`, roughly 20 leapfrog steps per sample, and an effective sample size in the thousands.
 
@@ -130,6 +147,8 @@ def one_fault(values):
 
 uz = jax.vmap(one_fault)(faults).sum(0)     # faults: an (n_faults, 9) array
 ```
+
+If the whole batch does not fit in memory, `jax.lax.map(one_fault, faults, batch_size=n)` evaluates it `n` sources at a time.
 
 `3_OkadaWrapper_compute.ipynb` works this through with the slip distribution of the 2011 Tohoku-oki earthquake.
 
@@ -156,37 +175,42 @@ For example,
 > [!NOTE]
 > `Uij` or `uij` means $\frac{\partial U_i}{\partial x_j}$ or $\frac{\partial u_i}{\partial x_j}$, respectively ($i,j=x,y,z$).
 > In other words, the first index represents the component of displacement, and the second one represents which variable to differentiate.
+> `Uij` is the displacement gradient and is not symmetrized; the strain tensor is $(U_{ij} + U_{ji})/2$.
+
+The derivatives are returned in a different order by the 1985 and 1992 functions, as in the original programs: `SPOINT` and `SRECTF` return `U11, U12, U21, U22, U31, U32` (grouped by the component of displacement), while `DC3D0` and `DC3D` return `UXX, UYX, UZX, UXY, UYY, UZY, UXZ, UYZ, UZZ` (grouped by the variable to differentiate). `OkadaWrapper` always uses the latter order.
 
 
 ## Remark 4: Precision
 
-In `float32`, the displacements differ from `float64` by about $3 \times 10^{-6}$ and their derivatives with respect to the source parameters by up to about $2 \times 10^{-5}$ for the fault in `6_OkadaWrapper_optimization.ipynb` (218 km × 46 km, 625 stations), both relative to the largest value of each component, which may be acceptable alongside neural network models. `float64` is recommended when precise gradients are required (e.g., gradient-based optimization), for small faults far from the stations, for nearly vertical faults, and for shallow faults (see below).
+In `float32`, the displacements differ from `float64` by about $3 \times 10^{-6}$ and their derivatives with respect to the source parameters by up to about $2 \times 10^{-5}$ for the fault in `6_OkadaWrapper_optimization.ipynb` (218 km × 46 km, 625 stations), both relative to the largest value of each component, which may be acceptable alongside neural network models. `float64` is recommended when precise gradients are required (e.g., gradient-based optimization), for small faults far from the stations, and for shallow faults (see below).
 
 
 ### Small faults far from the stations
 
-The displacement due to a rectangular fault is a sum of four terms, one for each corner of the fault. When the fault is small compared with its distance to the stations, these terms nearly cancel, and the `float32` error grows as the fault gets smaller. It also grows as the fault approaches vertical (see the next section). The largest `float32` error, relative to the largest displacement, for stations on a 600 km × 600 km grid (5 km spacing):
+The displacement due to a rectangular fault is a sum of four terms, one for each corner of the fault. When the fault is small compared with its distance to the stations, these terms nearly cancel, and the `float32` error grows as the fault gets smaller. The largest `float32` error, relative to the largest displacement, for stations on a 600 km × 600 km grid (5 km spacing):
 
 | Fault (length × width, depth) | Error, dip 20° | Error, dip 80° |
 |-|-|-|
-| 100 km × 50 km, 5 km | 0.0001% | 0.0003% |
-| 5 km × 5 km, 20 km | 0.001% | 0.01% |
-| 1 km × 1 km, 30 km | 0.06% | 0.7% |
+| 100 km × 50 km, 5 km | 0.0002% | 0.0003% |
+| 5 km × 5 km, 20 km | 0.001% | 0.002% |
+| 1 km × 1 km, 30 km | 0.06% | 0.09% |
 
 **Use `float64` for slip inversions with many small patches.**
 
 
 ### Nearly vertical faults
 
-Within about 0.06° of vertical ($|\cos(\text{dip})| < 10^{-3}$), the formulae for an inclined fault lose their derivative to a cancellation between two terms in $1/\cos(\text{dip})$, and the formulae for a vertical fault have no dip dependence to differentiate. In this range the gradient is taken from the inclined-fault formulae at a dip rotated $10^{-3}$ rad away from vertical. **All gradients, not only the one with respect to `dip`, are then accurate to only about 0.1% at the surface and 0.01% at depth, and to about 1% right next to the plane of the fault.** The displacements and strains themselves are not affected by this, but they lose digits of their own close to vertical (around $10^{-4}$ at dip = 89.9999°), as in the original FORTRAN programs.
+Okada's formulae for a rectangular fault contain terms proportional to $1/\cos(\text{dip})$ and $1/\cos^2(\text{dip})$. Each of them diverges as the fault becomes vertical, although their sum stays finite. The original FORTRAN programs therefore switch to a separate set of formulae for a vertical fault (`DC3D` when $|\cos(\text{dip})| < 10^{-6}$, `SRECTF` only when $\cos(\text{dip})$ is exactly zero), which gives the correct values.
 
-This rarely matters in practice: HMC and NUTS still sample the correct posterior (an inaccurate gradient only lowers the acceptance rate), and gradient-based optimization is affected only when the optimum lies in this range. Workarounds we examined:
+Ported as they are, these formulae cause two problems. First, the formulae for a vertical fault do not contain the dip, so automatic differentiation cannot take the derivative with respect to `dip` from them. Second, close to vertical the general formulae subtract large terms from each other, which costs accuracy in `float32` and in the derivatives.
 
-- Keep `dip` out of this range, e.g., with an upper bound of 89.9° on the prior or the optimizer, if the fault need not be exactly vertical.
-- Evaluate the inclined-fault formulae at two rotations, $\delta$ and $2\delta$, and use the gradient of $2S(\delta) - S(2\delta)$ (Richardson extrapolation). This makes the gradients accurate to about $10^{-6}$, but it was not adopted because it costs 10-30% more on every evaluation, whatever the dip.
-- Take the derivatives other than the one with respect to `dip` from the formula that computes the value. They become exact at dip = 90°, but are less accurate than the above at, e.g., 89.9999°.
+Since version 0.3.0 these terms are computed from equivalent expressions that never divide by $\cos(\text{dip})$ (see [OkadaTorch docs/NearVerticalFaults.md](https://github.com/msomeya1/OkadaTorch/blob/main/docs/NearVerticalFaults.md)). One set of formulae now covers every dip, and a nearly vertical fault needs no special care:
 
-**In `float32`, the displacements themselves break down close to vertical**, roughly as $1/\cos^2(\text{dip})$: on the grid of the previous section, the error for the 100 km × 50 km fault is 0.1% at dip = 89.5°, 2% at 89.9° and 200% at 89.99°, and the 5 km × 5 km fault is wrong by more than its own displacement already at 89.9°. `OkadaWrapper` does not protect against this; calling `SRECTF` or `DC3D` directly gives errors of the same size. Only $|\cos(\text{dip})| < 10^{-6}$, where the formulae for a vertical fault are used (including dip = 90° itself), is accurate. **Use `float64` for nearly vertical faults.**
+- In `float64`, the displacements, the strains and their derivatives with respect to `dip` agree with a 100-digit evaluation of Okada's formulae to $10^{-11}$ or better for $|\cos(\text{dip})|$ between $10^{-12}$ and $10^{-1}$.
+- `float32` is as accurate next to vertical as at any other dip. For the 100 km × 50 km fault of the table above the error is 0.0002% at dip = 89°, 89.9°, 89.99° and 90° alike; up to version 0.2.2 it was 0.03%, 2% and 200% at the first three. (At 89.99° one station of that grid lies 0.9 m from the upward continuation of the fault plane and is off by 0.01%. A station this close to the plane of the fault is affected in `float32` at any dip; see the following subsections.)
+- The outputs and all their derivatives are continuous in `dip` through 90°. A dip within $10^{-6}$ rad of vertical is no longer rounded to exactly vertical.
+
+Versions 0.2.0 to 0.2.2 took the gradient near vertical from the formulae for an inclined fault at a slightly rotated dip. Within about 0.06° of vertical this limited all gradients to an accuracy of about 0.1%, and within about $6 \times 10^{-5}$ degrees of vertical (but not at 90° itself) the derivative with respect to `dip` could be wrong by several percent to tens of percent, and the second derivative by more than an order of magnitude. If you sample or optimize `dip` near 90° with an older version, please upgrade.
 
 
 ### Faults that reach the surface
@@ -217,6 +241,13 @@ loss_and_grad = jax.jit(jax.value_and_grad(loss))
 
 The first call compiles, which takes a few seconds; later calls with the same array shapes reuse the compiled program. NumPyro's NUTS compiles the model itself, so nothing extra is needed there.
 
+`okada.compute` can also be jitted directly. Its Python arguments (`compute_strain`, `is_degree`, `fault_origin`, `return_iret`) must then be fixed, with `static_argnames` or `functools.partial`; `nu` may be traced:
+
+```python
+compute = jax.jit(okada.compute, static_argnames=("compute_strain", "fault_origin"))
+ux, uy, uz = compute(coords, params, compute_strain=False)
+```
+
 
 ## License
 
@@ -226,60 +257,8 @@ This covers the JAX implementation in this repository and not the original NIED 
 
 ## Version history
 
-### 0.2.2
+See [CHANGELOG.md](CHANGELOG.md).
 
-- **Displacement fixes**
-  - Displacements and strains were wrong near the along-strike extension of the upper or lower edge of a rectangular fault. For a fault that reaches the surface, this is the trace and its extension. The error was up to about 0.3 × slip. In `float64` only stations within about a centimeter of that line were affected (100 km fault), but in `float32` the zone was meters to hundreds of meters wide, and it also reached stations far along strike from a shallow buried fault. Two causes, both fixed:
-    - $R + \xi$ and $R + \eta$ lose all their digits there. They are now computed as $(\eta^2 + q^2)/(R - \xi)$ for $\xi < 0$, and likewise for $\eta$.
-    - Some terms diverge at each corner of the fault and cancel between corners. They were set to zero corner by corner, each with its own threshold, so one could be dropped while its partner was kept. All four corners now share one threshold.
-  - With `z` given (`DC3D`), stations at the surface within about 1 mm (`float64`) or 20 m (`float32`) of the trace of a fault that reaches the surface could return `NaN` or `inf` without being reported as singular. The same two changes were made there.
-  - Under `jax.jit` on the CPU with `compute_strain=True`, the displacements could be off by up to 1/8 of the slip where the two arguments of an arctangent are equal in size, typically along the line of the trace of a fault that reaches the surface and dips at exactly 45°. This was introduced in 0.2.1: the compiled code evaluated one comparison twice, and the two results could disagree by rounding.
-- **Gradient fixes**
-  - At stations in the plane of the fault (or its continuation) level with one of its ends along strike ($\xi = q = 0$), reverse-mode differentiation (`jax.grad`) returned `NaN`, and forward-mode differentiation, which `OkadaWrapper.gradient` uses, returned a wrong value without warning. A term linear in $\xi$ was missing from the derivative. Both modes are now correct, also for stations within rounding error of such a point.
-  - Without `z` (`SRECTF`), gradients at stations exactly on the along-strike extension of a surface trace were wrong by 10% or more. Fixed.
-- **`float32` accuracy**
-  - As a result of the displacement fixes, `float32` is much closer to `float64` than before: for the fault in `6_OkadaWrapper_optimization.ipynb` the largest difference in the displacements fell from about 0.2% to about $3 \times 10^{-6}$. The numbers in Remark 4 were measured again.
-- **Known limitations, now documented in Remark 4**
-  - In `float32`, the displacements break down for nearly vertical faults (a few percent at dip = 89.9° and worse closer to 90°, for a 100 km fault). dip = 90° itself is accurate.
-  - In `float32`, a station within about $2 \times 10^{-5}$ times the size of the fault from a surface trace (2 m for a 100 km fault) can be placed on the wrong side of the fault, without being reported as singular.
-  - Gradients lose digits at distances of about $10^{-13}$ to $10^{-10}$ times the size of the fault from the extension of a fault edge. They are correct exactly on it and further away.
-  - The Hessian with respect to the station coordinates is finite but wrong at $\xi = q = 0$. It was `NaN` before, so this is now harder to notice.
-- **Performance**
-  - A jit-compiled evaluation of the displacements and their gradient is about 10 to 20% slower at 625 stations (3% at 40,000 stations); with strains, 1 to 8%.
-- **Added tests** for the fixes above. Agreement with the original FORTRAN output is unchanged within its tolerance of $10^{-9}$; the tolerance of the GPU–CPU comparison was relaxed from $10^{-11}$ to $10^{-10}$.
+## Use of AI tools
 
-### 0.2.1
-
-- **Gradient fixes**
-  - Gradients were wrong at stations on the extension of a fault edge or of the fault plane, where one of the fault coordinates ($\xi$, $\eta$, $q$) is exactly zero. This happens for a whole row of grid stations when the fault corners lie on the grid. Two causes, both fixed:
-    - Arctangents of the form $\arctan(a/b)$ are set to zero where $b = 0$, as in the original FORTRAN, but their derivative there is finite. It was returned as zero; it is now computed through $\arctan(u) = \mathrm{sign}(u)\,\pi/2 - \arctan(1/u)$, an idea taken from [geodef](https://github.com/ericlindsey/geodef).
-    - Coordinates within rounding error of zero are snapped to exactly zero, and the snapping discarded their gradient. It now passes the gradient through.
-- **Documentation**
-  - Remark 4: `float32` errors for small faults far from the stations, and the known limitation of the gradients for nearly vertical faults.
-  - The `float32` warning now mentions small faults.
-- **Added tests** for the gradients at stations on the extension of a fault edge, and for the gradients of nearly vertical faults.
-
-### 0.2.0
-
-First working release, debugged and refactored together with `OkadaTorch` 0.2.0. Earlier development versions did not work properly.
-
-- **Fixes specific to JAX**
-  - `lax.cond` was handed functions defined anew on every call, so every call outside `jax.jit` compiled again and leaked the compiled code until the process ran out of memory mappings. Both formulae are now evaluated and one is selected with `jnp.where`.
-  - `D / (ET2 + Q2)` returned `NaN` where the original FORTRAN is finite (a guard that used to hide the `0/0` had been removed).
-- **Gradient issues** 
-  - Removed the remaining `if DISLn != 0.0` / `if POTn != 0.0` from the Okada (1992) kernels. They dropped the gradient at `rake=0` or `slip=0`, and made those kernels impossible to `jax.jit` or `jax.vmap`.
-  - Fixed `NaN` gradients caused by `jnp.where`, whose unselected branch is still evaluated: denominators are now made safe before the division.
-  - Fixed incorrect gradients `d/d(dip)` near and at `dip = 90`, using a surrogate gradient from the inclined-fault formula evaluated at `dip ≈ 90`.
-- **Singular station treatment** 
-  - At singular stations, the output is exactly zero, and `compute(..., return_iret=True)` reports which ones they are. Dummy coordinates are assigned to those stations so that the gradients stay finite.
-- **New features**
-  - `params["opening"]` (tensile) and `params["inflation"]` (isotropic; point source with `z` only) are now supported in `OkadaWrapper`.
-  - `jax.vmap` over every source parameter is supported.
-- **Input validation** 
-  - Raises `ValueError` instead of `AssertionError`.
-  - Unrecognized keys are rejected rather than ignored.
-  - Inputs are cast to one floating dtype, and Python numbers and numpy arrays are placed on the device of the other inputs.
-  - A warning is displayed in `float32`.
-- **Units** 
-  - Tolerances are relative, so the same fault gives the same answer whether you work in meters or kilometers.
-- **Added tests**, including a comparison with the original FORTRAN output and with `OkadaTorch`.
+Since version 0.2.0, [Claude Code](https://claude.com/claude-code) (with the Claude Fable and Claude Opus models of Anthropic) has been used to assist with the development of the code, the tests and the documentation.

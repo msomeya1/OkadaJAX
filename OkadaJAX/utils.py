@@ -1,3 +1,4 @@
+import math
 from typing import NamedTuple
 
 import jax.numpy as jnp
@@ -16,11 +17,20 @@ PI2 = 2.0 * jnp.pi
 # 1e4 works out to 1.2e-3 there, which snaps coordinates over hundreds of metres
 # on a 200 km fault (measured on OkadaTorch: 69% wrong in float32).
 REL_EPS_FACTOR = 1.0e2
-EPS_DIP = 1.0e-6         # |cos(dip)| below this selects the vertical-fault formulae
-# Below this the inclined-fault formulae keep their value but lose their
-# derivative to a cancellation between two 1/cos(dip) terms; `_surrogate_grad`
-# supplies it instead.
-DIP_GRAD_FLOOR = 1.0e-3
+# There is no snapping of a near-vertical dip.  The original FORTRAN rounds
+# |cos(dip)| < 1e-6 to a vertical fault; the rectangular-fault formulae below
+# hold at cos(dip) = 0 and next to it without that, and the rounding would make
+# the result jump by O(1e-6) there.
+
+# Series of the auxiliary functions T2 and L1 (see `_T2_T`, `_L1_L`) for small
+# arguments.  The direct forms cancel there, and each derivative loses another
+# digit or so.  The switches are where the direct forms are good to ~1e-15
+# (float64) in the value and the first two derivatives; the number of terms is
+# what the series needs at the switch for AUX_TOL (float64) or AUX_TOL32.
+AUX_SWITCH_T2 = 0.2      # |u| below this: series for T2(u) = (atan(u) - u) / u**3
+AUX_SWITCH_L1 = 0.1      # |z| below this: series for S3(z), z = t / (2 + t)
+AUX_TOL = 1.0e-13
+AUX_TOL32 = 3.0e-8
 
 
 def _safe_div(numerator, denominator, keep, fill=0.0):
@@ -65,31 +75,6 @@ def _atan_ratio(numerator, denominator):
     return jnp.where(abs_num > abs_den, inverse, direct)
 
 
-def _sqrt_zero_grad(value):
-    """`sqrt(value)` whose derivative is 0, not inf, where `value` is 0.
-
-    X = sqrt(XI**2 + Q**2) is 0 at a station on the plane of the fault, in line
-    with a fault end along strike (XI = Q = 0, e.g. a vertical fault whose ends
-    lie on grid nodes; not a singular station).  There the derivative of
-    jnp.sqrt is inf (or 0/0), and the backward pass gives nan.  The value is
-    unchanged.
-    """
-    positive = value > 0.0
-    return jnp.where(positive, jnp.sqrt(jnp.where(positive, value, 1.0)), 0.0)
-
-
-def _axis_term(XI, ET, X):
-    """Zero, with the XI derivative -sign(ET) where X = sqrt(XI**2 + Q**2) is 0.
-
-    At XI = Q = 0 both arguments of the arctangent of A5 / AI4 vanish and
-    `_atan_ratio` returns a zero derivative.  Near there it is
-    g(direction) - sign(ET)*XI*CD/(2*RD) + O(X**2); g cancels between the two ET
-    corners, the linear term does not.  It is zero at X = 0, so adding it changes
-    only the derivative.  This is its part that does not depend on the dip.
-    """
-    return jnp.where(X == 0.0, -jnp.sign(ET) * XI, 0.0)
-
-
 def _rel_eps(reference):
     """Relative tolerance for length comparisons, tied to the working precision."""
     return REL_EPS_FACTOR * jnp.finfo(jnp.asarray(reference).dtype).eps
@@ -106,38 +91,6 @@ def _length_scale(*values, reference):
         v = jnp.abs(jnp.asarray(v, dtype=dtype))
         out = v if out is None else jnp.maximum(out, v)
     return lax.stop_gradient(out)
-
-
-def _dip_offset(SD, CD, delta=DIP_GRAD_FLOOR):
-    """Rotate (SD, CD) away from the vertical by a *constant* angle.
-
-    Returns sin/cos of a dip shifted by a fixed amount, so `d(CD_off)/d(dip) =
-    -SD_off` follows from the chain rule; the shift carries no gradient itself.
-    The sign is chosen so the rotation always moves away from cos(dip) = 0.
-    """
-    sign_cd = jnp.where(CD >= 0.0, 1.0, -1.0)
-    sign_sd = jnp.where(SD >= 0.0, 1.0, -1.0)
-    angle = -sign_cd * sign_sd * delta            # constant w.r.t. autodiff
-    c, s = jnp.cos(angle), jnp.sin(angle)
-    return SD * c + CD * s, CD * c - SD * s
-
-
-def _surrogate_grad(use_surrogate, value, surrogate):
-    """`value`'s value, `surrogate`'s gradient, wherever `use_surrogate` is true.
-
-    A straight-through estimator, used near a vertical fault where the value and
-    the derivative must come from different places: the vertical-fault formula is
-    the exact limit but has no cos(dip) dependence to differentiate, while the
-    inclined one has the dependence but loses all precision computing it.
-    """
-    # `stop_gradient(value) + (surrogate - stop_gradient(surrogate))`, not the
-    # more common `surrogate + stop_gradient(value - surrogate)`: the second term
-    # is exactly zero here, so the forward value is bit-identical.  The other
-    # spelling leaves a rounding error of order ulp(surrogate), and
-    # |surrogate| >> |value| is the normal case.
-    return jnp.where(use_surrogate,
-                     lax.stop_gradient(value) + (surrogate - lax.stop_gradient(surrogate)),
-                     value)
 
 
 def _snap(value, scale):
@@ -194,45 +147,184 @@ def _blank_where(flag, arrays):
     return [jnp.where(flag, 0.0, a) for a in arrays]
 
 
-def _srectg_A_inclined(ALP, XI, ET, Q, SD, CD, R, X, RD, Y, DLE, axis):
-    """A1, A3, A4, A5 of `_SRECTG`, inclined-fault form.  `CD` must be non-zero."""
-    TD = SD / CD
-    A5 = ALP * 2.0 / CD * (_atan_ratio(
-        ET * (X + Q * CD) + X * (R + X) * SD, XI * (R + X) * CD
-    ) + axis * CD * (0.5 / RD))
-    A4 =  ALP / CD * (jnp.log(RD) - SD * DLE)
-    A3 =  ALP * ( Y / RD / CD - DLE) + TD * A4
-    A1 = -ALP / CD * XI / RD         - TD * A5
-    return A1, A3, A4, A5
+# --- one formula for every dip ------------------------------------------------
+# Okada's inclined-fault forms of the A/B/C (1985) and AI/AJ/AK (1992) terms
+# divide by cos(dip), up to 1/cos**3, and the divergences cancel between terms,
+# which loses all precision near a vertical fault (and the derivative in dip
+# even sooner).  The forms below are the same functions without the division,
+# valid for every dip, cos(dip) = 0 included.  With s = |sin(dip)|, c = cos(dip),
+#   k = c / (1 + s),  w = Q + k ET',  v = ET' - k Q,  t = -c w / (R + ET'),
+#   Q1 = R + ET' - k Q,  u = -k XI / Q1,
+# (ET' = sigma ET, sigma = sign(sin(dip)); see `_regular_terms`), and
+#   L1(t) = (log1p(t) - t) / t**2,   L(t) = log1p(t) / t,
+#   T2(u) = (atan(u) - u) / u**3,    T(u) = atan(u) / u,
+# all finite at t = 0, u = 0.  A5, A1 and AI4 differ from Okada's by a term
+# that does not depend on ET (A5 carries +-pi/c per corner in Okada's form);
+# it cancels between the two ET corners, so the per-corner values differ but
+# the displacements and strains do not.
 
 
-def _srectg_BC_inclined(ALP, XI, XI2, Q, SD, CD, RD, Y, RRD, RRE):
-    """B1, B2, C1, C3 of `_SRECTG`, inclined-fault form.  `CD` must be non-zero."""
-    TD = SD / CD
-    C1 = ALP / CD * XI * (RRD - SD * RRE)
-    C3 = ALP / CD * (Q * RRE - Y * RRD)
-    B1 = ALP / CD * (XI2 * RRD - 1.0) / RD - TD * C3
-    B2 = ALP / CD * XI * Y * RRD / RD      - TD * C1
-    return B1, B2, C1, C3
+def _n_terms(dtype, x_max):
+    """Number of series terms for truncation error AUX_TOL (float64) at x_max."""
+    tol = AUX_TOL if jnp.dtype(dtype) == jnp.float64 else AUX_TOL32
+    return max(1, math.ceil(math.log(tol) / math.log(x_max)))
 
 
-def _ub_AI_inclined(XI, ET, Q, SD, CD, SDCD, R, X, RD, Y, ALE, axis):
-    """AI3, AI4 of `_UB`, inclined-fault form.  `CD` must be non-zero."""
-    CDCD = CD**2
-    AI4 = 1.0 / CDCD * (XI / RD * SDCD + 2.0 * (_atan_ratio(
-        ET * (X + Q * CD) + X * (R + X) * SD, XI * (R + X) * CD
-    ) + axis * CD * (0.5 / RD)))
-    AI3 = (Y * CD / RD - ALE + SD * jnp.log(RD)) / CDCD
-    return AI3, AI4
+def _T2_T(u):
+    """T2(u) = (atan(u) - u) / u**3 and T(u) = atan(u) / u, both finite at 0.
+
+    Series below |u| = AUX_SWITCH_T2, direct forms above.  Under jit XLA may
+    evaluate a comparison once per use with different rounding (see
+    `_atan_ratio`), so the guards that keep each branch finite are a factor 2
+    wider than the switch, and whichever branch is selected is valid there.
+    """
+    au = jnp.abs(u)
+    small = au < AUX_SWITCH_T2
+    us = jnp.where(au < 2.0 * AUX_SWITCH_T2, u, 0.0)
+    x = us * us
+    n_t = _n_terms(u.dtype, AUX_SWITCH_T2**2)
+    ser = jnp.full_like(u, (-1.0) ** n_t / (2 * n_t + 1))
+    for n in reversed(range(n_t - 1)):
+        ser = ser * x + (-1.0) ** (n + 1) / (2 * n + 3)
+    ul = jnp.where(au > 0.5 * AUX_SWITCH_T2, u, 1.0)
+    at = jnp.arctan(ul)
+    T2 = jnp.where(small, ser, (at - ul) / ul**3)
+    T = jnp.where(small, 1.0 + x * ser, at / ul)
+    return T2, T
 
 
-def _ub_AJK_inclined(XI, Q, SD, CD, Y, Y11, D11, AJ2, AJ5):
-    """AK1, AK3, AJ3, AJ6 of `_UB`, inclined-fault form.  `CD` must be non-zero."""
-    AK1 = XI * (D11 - Y11 * SD) / CD
-    AK3 = (Q * Y11 - Y * D11) / CD
-    AJ3 = (AK1 - AJ2 * SD) / CD
-    AJ6 = (AK3 - AJ5 * SD) / CD
-    return AK1, AK3, AJ3, AJ6
+def _L1_L(t):
+    """L1(t) = (log1p(t) - t) / t**2 and L(t) = log1p(t) / t, for t > -1.
+
+    With z = t / (2 + t), log1p(t) = 2 atanh(z) and
+    L1 = -1/(2 + t) + 2 t / (2 + t)**3 * S3,  S3 = (atanh(z) - z) / z**3,
+    which has no cancellation; S3 is a series in z**2 for |z| < AUX_SWITCH_L1.
+    Elsewhere the direct forms.  Guards as in `_T2_T`.
+    """
+    tp2 = 2.0 + t
+    itp2 = 1.0 / tp2
+    z = t * itp2
+    az = jnp.abs(z)
+    small = az < AUX_SWITCH_L1
+    zs = jnp.where(az < 2.0 * AUX_SWITCH_L1, z, 0.0)
+    x = zs * zs
+    n_t = _n_terms(t.dtype, AUX_SWITCH_L1**2)
+    ser = jnp.full_like(t, 1.0 / (2 * n_t + 1))
+    for n in reversed(range(n_t - 1)):
+        ser = ser * x + 1.0 / (2 * n + 3)
+    ts = jnp.where(az < 2.0 * AUX_SWITCH_L1, t, 0.0)
+    L1s = itp2 * (2.0 * ts * itp2**2 * ser - 1.0)
+    tl = jnp.where(az > 0.5 * AUX_SWITCH_L1, t, 1.0)
+    lg = jnp.log1p(tl)
+    L1 = jnp.where(small, L1s, (lg - tl) / tl**2)
+    L = jnp.where(small, 1.0 + ts * L1s, lg / tl)
+    return L1, L
+
+
+class RegularTerms(NamedTuple):
+    sigma: Array      # +1 for sin(dip) >= 0, -1 below (mirror)
+    sp: Array         # |sin(dip)|
+    ETp: Array        # sigma * ET
+    reg: Array        # on the regular set of the (mirrored) formula
+    one_s: Array      # 1 + |sin(dip)|
+    K: Array          # cos(dip) / (1 + |sin(dip)|)
+    RE_s: Array       # R + ETp (a positive dummy off the regular set)
+    iRE: Array        # 1 / (R + ETp), 0 off the regular set
+    DLE: Array        # log(R + ETp), 0 off the regular set
+    W: Array
+    V: Array
+    WR: Array         # W / (R + ETp), 0 off the regular set
+    L1t: Array
+    Lt: Array
+    iQ1: Array        # 1 / Q1, 0 where Q1 = 0 or off the regular set
+    XQ1: Array
+    T2u: Array
+    a5: Array         # A5 / ALP of the mirrored formula, before the factor sigma
+    CD_s: Array       # cos(dip), 1 where it is 0
+    dA5: Array        # continuation of A5 where Q1 < 0 (see below)
+
+
+def _regular_terms(XI, ET, Q, R, RET, ret_nonzero, XQ2, SD, CD):
+    """Quantities shared by the A/AI terms of `_SRECTG` and `_UB` (no 1/cos(dip)).
+
+    For sin(dip) < 0 the formula is evaluated at the mirror (ET, SD) -> (-ET, -SD)
+    and the terms are multiplied by +1 or sigma; R, Q, XI, cos(dip) and R + D
+    are unchanged by the mirror.  Everything that the A/B/C terms divide by is
+    zeroed off the regular set (Okada's singular line XI = Q = 0, ET < 0 and
+    its immediate neighbourhood, `ret_nonzero`), so those terms come out 0 there.
+    """
+    SD = jnp.asarray(SD)
+    CD = jnp.asarray(CD)
+    sigma = jnp.copysign(1.0, SD)
+    pos = sigma > 0.0
+    sp = sigma * SD
+    ETp = sigma * ET
+    # R + ET' for the mirror is R - ET, without cancellation for ET > 0.
+    et_pos = ET > 0.0
+    RpET = jnp.where(et_pos, R + ET, 1.0)
+    REm = jnp.where(et_pos, XQ2 / RpET, R - ET)
+    reg = jnp.where(pos, ret_nonzero, REm > 0.0)
+    # The denominators are guarded by their own sign, not by `reg`: under jit
+    # the two uses of a mask may round differently (see `_atan_ratio`), and a
+    # point that `reg` selects must never have had its denominator replaced.
+    RE_raw = jnp.where(pos, RET, REm)
+    RE_s = jnp.where(RE_raw > 0.0, RE_raw, 1.0)
+    iRE = jnp.where(reg, 1.0 / RE_s, 0.0)
+    DLEp = jnp.where(reg, jnp.log(RE_s), 0.0)
+
+    one_s = 1.0 + sp
+    K = CD / one_s
+    W = Q + K * ETp
+    V = ETp - K * Q
+    WR = W * iRE
+    t = (-CD) * WR
+    L1t, Lt = _L1_L(jnp.where(t > -1.0, t, 0.0))
+    Q1 = RE_s - K * Q
+    # Q1 < 0 happens only where cos(dip) is not small (k Q > R + ET').  The
+    # formulas stay valid there with atan(u) on its principal branch; the
+    # continuous function (2/c) atan2(-k XI, Q1) differs from that by the
+    # constant -(2 pi / c) sign(XI), added below (`dA5`).
+    q1_nonzero = Q1 != 0.0
+    iQ1 = jnp.where(reg & q1_nonzero, 1.0 / jnp.where(q1_nonzero, Q1, 1.0), 0.0)
+    XQ1 = XI * iQ1
+    T2u, Tu = _T2_T(-K * XQ1)
+    a5 = (-2.0 / one_s) * XQ1 * Tu
+    CD_s = jnp.where(CD == 0.0, 1.0, CD)
+    dA5 = jnp.where(reg & (Q1 < 0.0), jnp.sign(XI) * ((-2.0 * jnp.pi) / CD_s), 0.0)
+    a5 = a5 + dA5
+    return RegularTerms(sigma, sp, ETp, reg, one_s, K, RE_s, iRE, DLEp, W, V, WR,
+                        L1t, Lt, iQ1, XQ1, T2u, a5, CD_s, dA5)
+
+
+def _a1_like(REG, XI, RD, Q, sign):
+    """A1 / ALP (sign = +1) or AI4 / sigma (sign = -1) of the mirrored formula.
+
+    Zero off the regular set (iQ1 = 0 there).  Where Q1 < 0, the same constant
+    as in A5 through A1 = -XI/(RD c) - (s/c) A5 and AI4 = XI s/(RD c) + A5/c.
+    """
+    K_, s_, E_, one_s = REG.K, REG.sp, REG.ETp, REG.one_s
+    if sign > 0:
+        out = (-XI * (K_ * (REG.RE_s + 2.0 * s_ * E_) + (2.0 * s_ - 1.0) * Q)
+               / (one_s * RD) * REG.iQ1
+               + 2.0 * s_ * K_ / one_s**2 * REG.XQ1**3 * REG.T2u)
+        return out - s_ / REG.CD_s * REG.dA5
+    out = (XI * ((2.0 - s_) * Q + 2.0 * K_ * E_ - K_ * (s_ + 2.0) * REG.RE_s)
+           / (one_s * RD) * REG.iQ1
+           - 2.0 * K_ / one_s**2 * REG.XQ1**3 * REG.T2u)
+    return out + REG.dA5 / REG.CD_s
+
+
+def _lam_gam(REG, RD):
+    """LAM and GAM, with A4 = LAM + k DLE' and A3 = sigma (GAM - DLE'/(1 + s')).
+
+    LAM = -(w/RE') L(t) and GAM = ET'/((1+s') RD) + s' w**2/(RD RE')
+    + s' (w/RE')**2 L1(t); 0 off the regular set.
+    """
+    WR = REG.WR
+    LAM = -WR * REG.Lt
+    GAM = (jnp.where(REG.reg, REG.ETp, 0.0) / (REG.one_s * RD) + REG.sp * WR * REG.W / RD
+           + REG.sp * WR**2 * REG.L1t)
+    return LAM, GAM
 
 
 def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
@@ -249,7 +341,8 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
         Fault coordinate.
     SD, CD : float or JAX array
         Sin, Cosine of dip-angle. 
-        (CD=0.0, SD=+/-1.0 should be given for vertical fault.)
+        (Unlike the FORTRAN, no exact CD=0.0, SD=+/-1.0 is needed for a
+        vertical fault: the formulae hold at and next to cos(dip) = 0.)
     DISL1, DISL2, DISL3 : float or JAX array
         Strike-, dip- and tensile-dislocation.
     compute_strain : bool
@@ -328,44 +421,21 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
     RRE = RE / R
 
 
-    # A1..A5.  Both formulae are evaluated and one is selected.  This used to be
-    # a lax.cond whose branch functions were defined inside this function: a new
-    # function object on every call, so every call outside jit compiled again
-    # and leaked the compiled code (J-1).  The divisions by CD are guarded by
-    # CD_safe, which is exactly 1 wherever the vertical formula wins, so the
-    # discarded branch stays finite and the selected values are unchanged.
-    vertical = CD == 0.0
-    CD_safe = jnp.where(vertical, 1.0, CD)
-    X = _sqrt_zero_grad(XI2 + Q2)
-    axis = _axis_term(XI, ET, X)
+    # A, B and C terms -- one formula valid for every dip, cos(dip) = 0 included
+    # (see `_regular_terms`).  No branch on the dip: the same expressions are
+    # evaluated for an inclined and a vertical fault.
+    REG = _regular_terms(XI, ET, Q, R, RET, ret_nonzero, XQ2, SD, CD)
+    s_, E_ = REG.sp, REG.ETp
+    one_s, K_, RE_s, W, V, iRE = REG.one_s, REG.K, REG.RE_s, REG.W, REG.V, REG.iRE
+    ALPsg = ALP * REG.sigma
 
-    A1_inclined, A3_inclined, A4_inclined, A5_inclined = _srectg_A_inclined(
-        ALP, XI, ET, Q, SD, CD_safe, R, X, RD, Y, DLE, axis)
-
-    RD2 = RD**2
-    A1_value = jnp.where(vertical, -ALP / 2.0 * XI * Q / RD2, A1_inclined)
-    A3_value = jnp.where(vertical,  ALP / 2.0 * (ET / RD + Y * Q / RD2 - DLE), A3_inclined)
-    A4_value = jnp.where(vertical, -ALP * Q / RD, A4_inclined)
-    A5_value = jnp.where(vertical, -ALP * XI * SD / RD, A5_inclined)
-
-    # Near a vertical fault neither formula can supply the derivative (see
-    # `_surrogate_grad`), so it is taken from the inclined formula evaluated at a
-    # dip rotated a constant DIP_GRAD_FLOOR away from vertical.  The A-, B- and
-    # C-terms need this because they are where 1/CD appears, and therefore where
-    # the 1/CD divergences have to cancel.
-    ill_conditioned = jnp.abs(CD) < DIP_GRAD_FLOOR
-    SD_off, CD_off = _dip_offset(SD, CD)
-    D_off  = ET * SD_off - Q * CD_off
-    Y_off  = ET * CD_off + Q * SD_off
-    RD_off = R + D_off
-    A1_surr, A3_surr, A4_surr, A5_surr = _srectg_A_inclined(
-        ALP, XI, ET, Q, SD_off, CD_off, R, X, RD_off, Y_off, DLE, axis)
-
-    A1 = _surrogate_grad(ill_conditioned, A1_value, A1_surr)
-    A3 = _surrogate_grad(ill_conditioned, A3_value, A3_surr)
-    A4 = _surrogate_grad(ill_conditioned, A4_value, A4_surr)
-    A5 = _surrogate_grad(ill_conditioned, A5_value, A5_surr)
-
+    # Mirror parity: A4, A1, C1, B1 even; A3, A5, C3, B2 odd (times sigma).
+    # All of them are zero off the regular set (iRE, iQ1 and RRDr vanish there).
+    LAM, GAM = _lam_gam(REG, RD)
+    A4 = ALP * (LAM + K_ * REG.DLE)
+    A3 = ALPsg * (GAM - REG.DLE / one_s)
+    A5 = ALPsg * REG.a5
+    A1 = ALP * _a1_like(REG, XI, RD, Q, +1)
     A2 = -ALP * DLE - A3
 
 
@@ -375,21 +445,18 @@ def _SRECTG(ALP, XI, ET, Q, SD, CD, DISL1, DISL2, DISL3, compute_strain,
         AET = (2.0 * R + ET) * RRE**2 / R
         R3 = R**3
 
-        B1_inclined, B2_inclined, C1_inclined, C3_inclined = _srectg_BC_inclined(
-            ALP, XI, XI2, Q, SD, CD_safe, RD, Y, RRD, RRE)
-        B1_value = jnp.where(vertical, ALP / 2.0 * Q       / RD2 * (2.0 * XI2 * RRD - 1.0), B1_inclined)
-        B2_value = jnp.where(vertical, ALP / 2.0 * XI * SD / RD2 * (2.0 * Q2  * RRD - 1.0), B2_inclined)
-        C1_value = jnp.where(vertical, ALP * XI * Q * RRD / RD, C1_inclined)
-        C3_value = jnp.where(vertical, ALP * SD / RD * (XI2 * RRD - 1.0), C3_inclined)
-
-        RRD_off = 1.0 / (R * RD_off)
-        B1_surr, B2_surr, C1_surr, C3_surr = _srectg_BC_inclined(
-            ALP, XI, XI2, Q, SD_off, CD_off, RD_off, Y_off, RRD_off, RRE)
-
-        B1 = _surrogate_grad(ill_conditioned, B1_value, B1_surr)
-        B2 = _surrogate_grad(ill_conditioned, B2_value, B2_surr)
-        C1 = _surrogate_grad(ill_conditioned, C1_value, C1_surr)
-        C3 = _surrogate_grad(ill_conditioned, C3_value, C3_surr)
+        RRDr = jnp.where(REG.reg, RRD, 0.0)
+        QWV = Q * W * iRE + V                 # (Q*W + V*(R+ET')) / (R+ET')
+        C1 = XI * RRDr * (K_ + s_ * W * iRE)
+        C3 = -RRDr * QWV
+        B2 = XI * RRDr / RD * (V + s_ * K_ * W + s_**2 * W**2 * iRE + CD * Q
+                               - s_ * (s_ * E_ + RE_s) / one_s)
+        B1 = RRDr / RD * (W * (R - s_ * QWV)
+                          - (CD * (Q2 + E_ * RE_s) + s_ * Q * R) / one_s)
+        B1 = ALP * B1
+        B2 = ALPsg * B2
+        C1 = ALP * C1
+        C3 = ALPsg * C3
 
         B3 = -ALP * XI * RRE - B2
         B4 = -ALP * (CD / R + Q * SD * RRE) - B1
@@ -992,6 +1059,38 @@ def _UA(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
 
 
 
+def _ub_dip_terms(XI, ET, Q, R, RD, RET, XI2, Q2, SD, CD, D11=None):
+    """AI3, AI4 and (given D11 = 1/(R*RD), else None) AK1, AK3, AJ3, AJ6 of `_UB`.
+
+    The terms of `_UB` that Okada writes with 1/cos(dip), in the form of
+    `_regular_terms`: valid for every dip, vertical included.  AI4 differs from
+    Okada's by a term that does not depend on ET (see the comment above
+    `_n_terms`); AI3, AK1, AK3, AJ3 and AJ6 are the same functions (for
+    sin(dip) < 0 all six up to such a term).  `RD` is R + D, `RET` is R + ET, 0 where KET == 1.  Split out
+    of `_UB` so that the terms can be tested on their own.
+    """
+    ret_nonzero = RET > 0.0                  # RET is 0 where KET == 1
+    REG = _regular_terms(XI, ET, Q, R, RET, ret_nonzero, XI2 + Q2, SD, CD)
+    sg, s_, E_ = REG.sigma, REG.sp, REG.ETp
+    one_s, K_, RE_s, W, V, iRE = REG.one_s, REG.K, REG.RE_s, REG.W, REG.V, REG.iRE
+    _, GAM = _lam_gam(REG, RD)
+    AI3 = sg * (GAM - REG.DLE / one_s)
+    AI4 = sg * _a1_like(REG, XI, RD, Q, -1)
+    if D11 is None:
+        return AI3, AI4, None, None, None, None
+
+    D11r = jnp.where(REG.reg, D11, 0.0)
+    QWV = Q * W * iRE + V
+    AK1 = XI * D11r * (K_ + s_ * W * iRE)
+    AK3 = -D11r * QWV
+    AJ3 = XI * D11r / RD * ((RE_s + s_ * E_) / one_s - K_ * W - s_ * V
+                            - s_ * W**2 * iRE)
+    AJ6 = D11r / RD * ((Q * R - CD * (Q2 + E_ * RE_s)) / one_s + W * QWV
+                       + s_ * (2.0 * Q * V - W * (RE_s + E_) + CD * (W**2 + V**2)))
+    # Mirror parity: AK1, AJ3 even; AK3, AJ6 odd.
+    return AI3, AI4, AK1, sg * AK3, AJ3, sg * AJ6
+
+
 def _UB(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
     """
     Displacement and strain at depth (Part-B) 
@@ -1024,34 +1123,17 @@ def _UB(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
     U = [jnp.zeros_like(XI) for _ in range(N_variable)]
     DU = [None] * N_variable
 
-    ALP3, SD, CD, SDSD, CDCD, SDCD = C0.ALP3, C0.SD, C0.CD, C0.SDSD, C0.CDCD, C0.SDCD
+    ALP3, SD, CD, SDSD, SDCD = C0.ALP3, C0.SD, C0.CD, C0.SDSD, C0.SDCD
     XI2, Q2, R, Y, D, TT = C2.XI2, C2.Q2, C2.R, C2.Y, C2.D, C2.TT
-    ALE, X11, Y11 = C2.ALE, C2.X11, C2.Y11
+    X11, Y11 = C2.X11, C2.Y11
         
     RD = R + D
 
-    # Both formulae, then select: a Python `if` on CD cannot be traced by jit or
-    # batched by vmap.  CD_safe keeps the discarded inclined branch finite.
-    vertical = CD == 0.0
-    CD_safe = jnp.where(vertical, 1.0, CD)
-    X = _sqrt_zero_grad(XI2 + Q2)
-    axis = _axis_term(XI, ET, X)
-    AI3_inclined, AI4_inclined = _ub_AI_inclined(
-        XI, ET, Q, SD, CD_safe, SDCD, R, X, RD, Y, ALE, axis)
-    AI3_value = jnp.where(vertical, (ET / RD + Y * Q / RD**2 - ALE) / 2.0, AI3_inclined)
-    AI4_value = jnp.where(vertical, XI * Y / RD**2 / 2.0, AI4_inclined)
-
-    # Same surrogate-gradient treatment as in `_SRECTG`.
-    ill_conditioned = jnp.abs(CD) < DIP_GRAD_FLOOR
-    SD_off, CD_off = _dip_offset(SD, CD)
-    D_off  = ET * SD_off - Q * CD_off
-    Y_off  = ET * CD_off + Q * SD_off
-    RD_off = R + D_off
-    AI3_surr, AI4_surr = _ub_AI_inclined(
-        XI, ET, Q, SD_off, CD_off, SD_off * CD_off, R, X, RD_off, Y_off, ALE, axis)
-
-    AI3 = _surrogate_grad(ill_conditioned, AI3_value, AI3_surr)
-    AI4 = _surrogate_grad(ill_conditioned, AI4_value, AI4_surr)
+    # One formula for every dip; see `_ub_dip_terms` and the corresponding
+    # block in `_SRECTG`.
+    D11 = 1.0 / (R * RD) if compute_strain else None
+    AI3, AI4, AK1, AK3, AJ3, AJ6 = _ub_dip_terms(XI, ET, Q, R, RD, C2.RET, XI2, Q2,
+                                                 SD, CD, D11)
 
     AI1 = -XI / RD * CD - AI4 * SD 
     AI2 = jnp.log(RD) + AI3 * SD 
@@ -1063,27 +1145,8 @@ def _UB(XI, ET, Q, DISL1, DISL2, DISL3, C0, C2, compute_strain):
         R3, Y32 = C2.R3, C2.Y32
         EY, EZ, FY, FZ, GY, GZ, HY, HZ = C2.EY, C2.EZ, C2.FY, C2.FZ, C2.GY, C2.GZ, C2.HY, C2.HZ
 
-        D11 = 1.0 / (R * RD)
         AJ2 = XI * Y / RD * D11
         AJ5 = -(D + Y**2 / RD) * D11
-
-        AK1_inclined, AK3_inclined, AJ3_inclined, AJ6_inclined = _ub_AJK_inclined(
-            XI, Q, SD, CD_safe, Y, Y11, D11, AJ2, AJ5)
-        AK1_value = jnp.where(vertical, XI * Q / RD * D11, AK1_inclined)
-        AK3_value = jnp.where(vertical, SD / RD * (XI2 * D11 - 1.0), AK3_inclined)
-        AJ3_value = jnp.where(vertical, -XI / RD**2 * (Q2 * D11 - 0.5), AJ3_inclined)
-        AJ6_value = jnp.where(vertical, - Y / RD**2 * (XI2 * D11 - 0.5), AJ6_inclined)
-
-        D11_off = 1.0 / (R * RD_off)
-        AJ2_off = XI * Y_off / RD_off * D11_off
-        AJ5_off = -(D_off + Y_off**2 / RD_off) * D11_off
-        AK1_surr, AK3_surr, AJ3_surr, AJ6_surr = _ub_AJK_inclined(
-            XI, Q, SD_off, CD_off, Y_off, Y11, D11_off, AJ2_off, AJ5_off)
-
-        AK1 = _surrogate_grad(ill_conditioned, AK1_value, AK1_surr)
-        AK3 = _surrogate_grad(ill_conditioned, AK3_value, AK3_surr)
-        AJ3 = _surrogate_grad(ill_conditioned, AJ3_value, AJ3_surr)
-        AJ6 = _surrogate_grad(ill_conditioned, AJ6_value, AJ6_surr)
 
         XY = XI * Y11
         AK2 = 1.0 / R + AK3 * SD
@@ -1313,13 +1376,9 @@ def medium_constants(ALPHA, DIP, is_degree):
         SD = jnp.sin(DIP)
         CD = jnp.cos(DIP)
 
-    # Snap a near-vertical dip so the rectangular formulae take their
-    # vertical-fault branch instead of dividing by a cosine of 6e-17.  On the
-    # *value* only: a plain jnp.where would sever d/d(dip) here, before the
-    # kernel sees it, and nothing downstream could recover it.
-    mask = (jnp.abs(CD) < EPS_DIP)
-    SD = _surrogate_grad(mask, jnp.where(mask, jnp.sign(SD), SD), SD)
-    CD = _surrogate_grad(mask, jnp.where(mask, 0.0, CD), CD)
+    # The FORTRAN snaps |cos(dip)| < 1e-6 to a vertical fault.  Not here: the
+    # formulae hold at and next to cos(dip) = 0 (see `_regular_terms`), for the
+    # point source as well as the rectangle.
 
     SDSD, CDCD, SDCD = SD**2, CD**2, SD * CD
     return MediumConstants(
@@ -1434,6 +1493,7 @@ class FaultGeometry(NamedTuple):
     GZ: Array
     HY: Array
     HZ: Array
+    RET: Array        # R + ET, 0 where KET == 1
 
 
 def fault_geometry(XI, ET, Q, SD, CD, KXI, KET):
@@ -1481,4 +1541,5 @@ def fault_geometry(XI, ET, Q, SD, CD, KXI, KET):
         GZ=2.0 * X11 * CD + D * Q * X32,
         HY=D * Q * X32 + XI * Q * Y32 * SD,
         HZ=Y * Q * X32 + XI * Q * Y32 * CD,
+        RET=jnp.where(ket_regular, RET, 0.0),
     )

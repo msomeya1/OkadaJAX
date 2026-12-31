@@ -99,13 +99,18 @@ def wrapper_configurations(device):
         return {k: put(v, device) for k, v in base.items()}
 
     rect = dict(length=218.0, width=46.0)
+    # With fault_origin="center" the depth is that of the centre: 30 km keeps the
+    # fault (top edge 10.7 km) below the surface, as in OkadaTorch's generator.
+    origin_depth = {"topleft": 6.5, "center": 30.0}
     cases = {}
     for origin in ("topleft", "center"):
         for strain in (False, True):
             cases[f"rect_surface_{origin}_strain{int(strain)}"] = (
-                {"x": X, "y": Y}, p(**rect), dict(fault_origin=origin, compute_strain=strain))
+                {"x": X, "y": Y}, p(depth=origin_depth[origin], **rect),
+                dict(fault_origin=origin, compute_strain=strain))
             cases[f"rect_depth_{origin}_strain{int(strain)}"] = (
-                {"x": X, "y": Y, "z": Z}, p(**rect), dict(fault_origin=origin, compute_strain=strain))
+                {"x": X, "y": Y, "z": Z}, p(depth=origin_depth[origin], **rect),
+                dict(fault_origin=origin, compute_strain=strain))
     for strain in (False, True):
         cases[f"point_surface_strain{int(strain)}"] = (
             {"x": X, "y": Y}, p(), dict(compute_strain=strain))

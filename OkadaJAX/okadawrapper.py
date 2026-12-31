@@ -22,10 +22,60 @@ FAULT_ORIGINS    = ("topleft", "center")
 KNOWN_COORDS = REQUIRED_COORDS + OPTIONAL_COORDS
 KNOWN_PARAMS = REQUIRED_PARAMS + RECTANGLE_PARAMS + OPTIONAL_PARAMS
 
+# Floating-point dtypes the wrapper computes in.  Other floating (float16,
+# bfloat16) and complex inputs are refused; integer and boolean ones are
+# promoted (see `_common_dtype`).
+SUPPORTED_DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.float64))
+
 # Bounded by the requirement that the elastic energy be positive definite.
 # nu = 0.5 is the incompressible limit, where the 1985 medium constant 1 - 2*nu
 # vanishes; the formulae stay finite there, so it would not fail on its own.
 NU_RANGE = (-1.0, 0.5)
+
+
+# Relative tolerance, in units of the working dtype's eps, below which a source
+# that reaches the surface counts as touching it rather than poking above it.
+# Same order as the kernels' REL_EPS_FACTOR (utils.py); kept separate so that
+# the wrapper does not depend on a private constant of the kernels.
+SURFACE_REL_EPS_FACTOR = 1.0e2
+
+
+def _source_above_surface(depth, width, sd, fault_origin):
+    """Flag a source whose shallowest point is above the surface.
+
+    Returns `(above, depth)`: `above` is a 0-dim bool array, and `depth` is the
+    caller's depth, except where `above` holds, where it is replaced by a depth
+    that puts the whole source below the surface.  The kernels are then run on
+    that harmless geometry and their output discarded: a source above the
+    surface gives isolated NaNs, which would reach the gradient through the
+    discarded branch of `jnp.where` if they were merely masked afterwards.
+
+    Everything is an array operation, so it traces under jit and each source of
+    a jax.vmap batch is judged on its own.
+
+    A point source is above the surface if `depth < 0`.  A rectangle is judged
+    by both of its along-dip edges -- with `sin(dip) < 0` the "lower" one is the
+    shallower -- with a tolerance relative to the fault's size, so that a fault
+    that just reaches the surface (`fault_origin="center"`,
+    `depth = width/2 * sin(dip)`) is not rejected for a rounding error.
+    """
+    if width is None:                                        # point source
+        shallowest = depth
+        scale = jax.lax.stop_gradient(jnp.abs(depth))
+        above = depth < 0.0
+    else:
+        if fault_origin == "topleft":
+            ends = (depth, depth + width * sd)
+        else:   # "center"
+            ends = (depth - width * sd / 2, depth + width * sd / 2)
+        shallowest = jnp.minimum(*ends)
+        scale = jax.lax.stop_gradient(jnp.maximum(jnp.abs(depth), jnp.abs(width)))
+        tol = SURFACE_REL_EPS_FACTOR * jnp.finfo(jnp.result_type(depth)).eps * scale
+        above = shallowest < -tol
+    # Shifted so that the shallowest point lies `scale` (> 0 whenever `above`)
+    # below the surface.
+    safe = depth - jax.lax.stop_gradient(shallowest) + scale
+    return above, jnp.where(above, safe, depth)
 
 
 def _common_dtype(arrays):
@@ -48,12 +98,23 @@ def _concrete_device(arrays):
     """The device of the first array that has one, or None.
 
     Inside jit or vmap the inputs are tracers, which have no device of their own
-    and need none: the whole computation already runs in one place.
+    and need none: the whole computation already runs in one place.  A tracer
+    is recognised by `devices()` raising, which uses only the public API
+    (`jax.core.Tracer` belongs to the legacy internal `jax.core`).
     """
     for a in arrays:
-        if isinstance(a, jax.Array) and not isinstance(a, jax.core.Tracer):
-            return next(iter(a.devices()))
+        if isinstance(a, jax.Array):
+            try:
+                return next(iter(a.devices()))
+            except jax.errors.ConcretizationTypeError:   # a tracer
+                continue
     return None
+
+
+# What reading a tracer's value raises (jax 0.6 to 0.12: ConcretizationTypeError
+# for float(); the array conversion error is listed for completeness).
+_TRACER_VALUE_ERRORS = (jax.errors.ConcretizationTypeError,
+                        jax.errors.TracerArrayConversionError)
 
 
 def _validate(coords, params, fault_origin="topleft", nu=0.25):
@@ -92,6 +153,31 @@ def _validate(coords, params, fault_origin="topleft", nu=0.25):
 
     supplied = [v for mapping in (coords, params) for v in mapping.values()
                 if hasattr(v, "dtype")]
+
+    # Half precision and complex inputs are refused rather than promoted: a
+    # float16/bfloat16 coordinate has already lost its digits before it gets
+    # here, and a complex one would have its imaginary part dropped by the
+    # cast.  Integer and boolean inputs remain fine (see `_common_dtype`).
+    bad = {f"{label}[{k!r}]": jnp.dtype(v.dtype)
+           for label, mapping in (("coords", coords), ("params", params))
+           for k, v in mapping.items()
+           if hasattr(v, "dtype")
+           and (jnp.issubdtype(v.dtype, jnp.floating)
+                or jnp.issubdtype(v.dtype, jnp.complexfloating))
+           and jnp.dtype(v.dtype) not in SUPPORTED_DTYPES}
+    bad.update({f"{label}[{k!r}]": "complex (Python number)"
+                for label, mapping in (("coords", coords), ("params", params))
+                for k, v in mapping.items() if isinstance(v, complex)})
+    if bad:
+        raise ValueError(
+            f"OkadaJAX computes in float32 or float64 only, got "
+            f"{', '.join(f'{k}: {d}' for k, d in bad.items())}. float16 and "
+            f"bfloat16 are not accurate enough for these formulae, and complex "
+            f"inputs are not meaningful. Cast the inputs with "
+            f".astype(jnp.float64) (recommended, with "
+            f"jax.config.update('jax_enable_x64', True)) or "
+            f".astype(jnp.float32).")
+
     used_dtype = _common_dtype(supplied)
     # A Python number has no device.  Computed on its own -- the trig in
     # `setup()` -- it would run on JAX's default device, which need not be the
@@ -107,13 +193,27 @@ def _validate(coords, params, fault_origin="topleft", nu=0.25):
     coords = {k: _cast(v) for k, v in coords.items()}
     params = {k: _cast(v) for k, v in params.items()}
 
-    if used_dtype in (jnp.float32, jnp.float16, jnp.bfloat16):
+    # One source per call.  A (N,) parameter used to be broadcast silently
+    # against the stations -- station i paired with source i -- and a (2, 1)
+    # one changed the shape of the output.  `ndim` is static, so this is free
+    # under jit, and inside jax.vmap each example is 0-dim, so batching over
+    # sources is unaffected.
+    shaped = {k: tuple(v.shape) for k, v in params.items() if jnp.ndim(v) != 0}
+    if shaped:
+        raise ValueError(
+            f"every value of 'params' must be a scalar (0-dim), got shapes "
+            f"{shaped}. One call evaluates one source; for several sources, map "
+            f"`compute` over them with jax.vmap (and sum over the batch "
+            f"dimension for their combined field).")
+
+    if used_dtype == jnp.float32:
         warnings.warn(
-            f"OkadaJAX is running in {jnp.dtype(used_dtype).name}. On a large fault "
+            f"OkadaJAX is running in float32. On a large fault "
             f"this costs up to about 2e-5 (relative) on the displacements and their "
-            f"gradients; the error grows for a small fault far from the stations, and "
-            f"rapidly as a fault approaches vertical (a few percent at 0.1 degrees from "
-            f"vertical on a large fault, more on a small one). JAX uses float32 unless "
+            f"gradients; the error grows for a small fault far from the stations. "
+            f"Prefer float64 for such a fault, for one that is shallow compared with "
+            f"its own dimensions, or when the gradients themselves are the result. "
+            f"JAX uses float32 unless "
             f"float64 is enabled with "
             f"jax.config.update('jax_enable_x64', True) at the start of the "
             f"program -- without it, float64 numpy arrays are silently truncated.",
@@ -153,8 +253,16 @@ def _validate(coords, params, fault_origin="topleft", nu=0.25):
             f"got {fault_origin!r}. (It is ignored for a point source, but is "
             f"still checked so that a typo cannot pass unnoticed.)")
 
+    # A traced `nu` -- an argument of jax.jit, a jax.vmap batch dimension, or
+    # the variable of jax.grad -- has no value to check, and float() on it
+    # raises, so it is not checked.  A traced `nu` is typically one being
+    # estimated, whose range is the caller's to enforce.
     lo, hi = NU_RANGE
-    if not (lo < float(nu) < hi):
+    try:
+        nu_value = float(nu)
+    except _TRACER_VALUE_ERRORS:
+        nu_value = None
+    if nu_value is not None and not (lo < nu_value < hi):
         raise ValueError(
             f"Poisson's ratio must satisfy {lo} < nu < {hi}, got {nu!r}. "
             f"This is the range in which the elastic energy is positive "
@@ -198,7 +306,8 @@ class OkadaWrapper:
             source).  `"opening"` (tensile) and `"inflation"` (isotropic; point
             source with `"z"` only) are optional and default to zero.
             Unrecognized keys are rejected.
-            Each value must be a scalar: a 0-dim JAX array or a plain Python number.
+            Each value must be a scalar: a 0-dim JAX array or a plain Python
+            number; anything else raises `ValueError`.
 
         compute_strain : bool, default True
             Option to calculate the spatial derivative of the displacement.
@@ -217,8 +326,11 @@ class OkadaWrapper:
             represent the coordinates of the rectangle's center.
             Other strings cannot be specified.            
 
-        nu : float, default 0.25
-            Poisson's ratio.
+        nu : float or JAX array, default 0.25
+            Poisson's ratio.  A concrete value must satisfy -1 < nu < 0.5.
+            A traced `nu` (an argument of `jax.jit`, a `jax.vmap` batch
+            dimension, or the variable of `jax.grad`) is not range-checked,
+            since it has no value to check.
 
         return_iret : bool, default False
             Also return the singularity flag, as `(out, iret)`.
@@ -242,7 +354,15 @@ class OkadaWrapper:
 
         iret : JAX array (int), only if `return_iret` is `True`
             Same shape as `coords["x"]`.  0 normal, 1 singular (the station
-            coincides with the source or lies on a fault edge), 2 positive z.
+            coincides with the source or lies on a fault edge), 2 the station
+            or the source is above the surface: a positive z, or a source whose
+            shallowest point is above z = 0 (a point source with negative
+            `"depth"`, or a rectangle with either along-dip edge above the
+            surface, whichever `fault_origin`; one that just reaches the
+            surface is computed as usual).  Such a source flags every station,
+            with zero output (also when `return_iret` is `False`) and a finite
+            gradient.  The low-level functions SPOINT, SRECTF, DC3D0 and DC3D
+            do not check the source depth.
             Without it, a zeroed station is indistinguishable from one whose
             displacement genuinely vanishes.
         """
@@ -259,6 +379,10 @@ class OkadaWrapper:
 
         # ---- 1. setup ----
         ss, cs, sd, cd, u_strike, u_dip = setup(strike, dip, rake, slip, is_degree)
+        # A source above the surface is run at a harmless depth and reported
+        # like a station above it: zero output, IRET = 2 at every station.
+        above, depth = _source_above_surface(
+            depth, params["width"] if is_rectangular else None, sd, fault_origin)
         xx =  (x - x_fault) * ss + (y - y_fault) * cs
         yy = -(x - x_fault) * cs + (y - y_fault) * ss
 
@@ -318,6 +442,9 @@ class OkadaWrapper:
                     u_strike, u_dip, opening, compute_strain, return_iret=True
                 )
 
+        iret = jnp.where(above, 2, iret).astype(iret.dtype)
+        out = [jnp.where(above, jnp.zeros_like(u), u) for u in out]
+
 
         # ---- 3. inversely rotate coordinate ----
         if compute_strain:
@@ -374,7 +501,8 @@ class OkadaWrapper:
             source).  `"opening"` (tensile) and `"inflation"` (isotropic; point
             source with `"z"` only) are optional and default to zero.
             Unrecognized keys are rejected.
-            Each value must be a scalar: a 0-dim JAX array or a plain Python number.
+            Each value must be a scalar: a 0-dim JAX array or a plain Python
+            number; anything else raises `ValueError`.
 
         arg : str
             Name of the variable to be differentiated. 
@@ -397,8 +525,8 @@ class OkadaWrapper:
             represent the coordinates of the rectangle's center.
             Other strings cannot be specified.    
 
-        nu : float, default 0.25
-            Poisson's ratio.
+        nu : float or JAX array, default 0.25
+            Poisson's ratio; see `compute`.
 
 
         Returns
@@ -474,13 +602,18 @@ class OkadaWrapper:
             source).  `"opening"` (tensile) and `"inflation"` (isotropic; point
             source with `"z"` only) are optional and default to zero.
             Unrecognized keys are rejected.
-            Each value must be a scalar: a 0-dim JAX array or a plain Python number.
+            Each value must be a scalar: a 0-dim JAX array or a plain Python
+            number; anything else raises `ValueError`.
 
         arg1, arg2 : str
             Names of the variable to be differentiated. 
             These should be keys of `coords` or `params`.
             Both `arg1` and `arg2` must be variables of the same kind; 
             both must be `coords` or both must be `params`.
+            The mixed derivatives (one coordinate, one parameter) of the
+            displacement are available instead from
+            `gradient(..., arg=<parameter>, compute_strain=True)`: its last nine
+            outputs are the parameter derivatives of the displacement gradient.
 
         compute_strain : bool, default True
             Option to calculate the spatial derivative of the displacement.
@@ -499,8 +632,8 @@ class OkadaWrapper:
             represent the coordinates of the rectangle's center.
             Other strings cannot be specified.    
 
-        nu : float, default 0.25
-            Poisson's ratio. 
+        nu : float or JAX array, default 0.25
+            Poisson's ratio; see `compute`.
 
 
         Returns
@@ -525,7 +658,9 @@ class OkadaWrapper:
             raise ValueError(
                 f"arg1={arg1!r} and arg2={arg2!r} must both be coordinates or "
                 f"both be source parameters; mixed second derivatives "
-                f"(coordinate x parameter) are not supported.")
+                f"(coordinate x parameter) are not supported here. They are "
+                f"what gradient(..., arg=<parameter>, compute_strain=True) "
+                f"returns as its last nine outputs.")
 
 
         if ("z" in coords) and (arg1 in ["x", "y", "z"]) and (arg2 in ["x", "y", "z"]):

@@ -39,6 +39,20 @@ def _fd_grad(okada, coords, params, name, **kw):
     return (out[0] - out[1]) / (2.0 * h)
 
 
+def _fd_grad_into_the_medium(okada, coords, params, name, **kw):
+    """Second-order one-sided difference, stepping only towards +value.
+
+    For `depth` at a fault that reaches the surface: a central difference would
+    step above the surface, where the wrapper now returns zero (IRET = 2).
+    """
+    v0 = float(params[name])
+    h = 1e-5 * max(abs(v0), 1.0)
+    f = [float(_functional(okada, coords,
+                           dict(params, **{name: jnp.full_like(params[name], v0 + s * h)}), **kw))
+         for s in (0.0, 1.0, 2.0)]
+    return (-3.0 * f[0] + 4.0 * f[1] - f[2]) / (2.0 * h)
+
+
 def _assert_close(ad, fd, what):
     scale = max(abs(fd), abs(ad), 1e-12)
     err = abs(ad - fd) / scale
@@ -108,7 +122,7 @@ def test_gradient_wrt_slip_at_zero_slip(okada, with_z):
 @pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
 def test_gradient_wrt_dip_at_vertical_fault(okada, with_z):
     """d(u)/d(dip) is continuous through dip=90, so the value at 90 must be close
-    to the value just below it (a finite difference would cross the snap band)."""
+    to the value just below it."""
     cpu = jax.devices("cpu")[0]
     coords = make_coords(cpu, with_z=with_z)
     near = _ad_grad(okada, coords, make_params(cpu, dip=89.5), "dip")
@@ -123,7 +137,8 @@ def test_gradient_wrt_dip_at_vertical_fault(okada, with_z):
 def test_gradient_wrt_dip_is_smooth_through_vertical(okada, with_z, dip):
     """A-3 regression, the wider half.  The inclined formulae compute d/d(dip) as a
     cancellation of two 1/cos(dip) terms, which used to lose all precision well
-    before the snap band (48% wrong at 89.999, 15800% and sign-flipped at 89.9999)."""
+    well before the vertical (48% wrong at 89.999, 15800% and sign-flipped at
+    89.9999)."""
     cpu = jax.devices("cpu")[0]
     coords = make_coords(cpu, with_z=with_z)
     reference = _ad_grad(okada, coords, make_params(cpu, dip=89.5), "dip")
@@ -190,13 +205,13 @@ def test_gradient_on_the_extension_of_a_fault_edge(okada, dip, x, y, z):
     vertical = dip == 90.0
     for name in PARAM_NAMES:
         if vertical and name == "dip":
-            continue        # a finite difference would cross the snap band at dip=90
+            continue        # d/d(dip) at the vertical: test_near_vertical.py
         ad = _ad_grad(okada, coords, params, name)
         fd = _fd_grad(okada, coords, params, name)
         if vertical:
-            # Loose: the known near-vertical limitation, see
-            # test_non_dip_gradients_on_a_vertical_fault.  The bug this guards
-            # against is a gradient of zero, or wrong by tens of percent.
+            # Loose, from the time of the near-vertical surrogate gradient (good
+            # to about 1e-3, up to v0.2.2).  The bug this guards against is a
+            # gradient of zero, or wrong by tens of percent.
             assert abs(ad - fd) < 1e-2 * max(abs(fd), abs(ad), 1e-12), \
                 f"d/d({name}): AD={ad!r} vs FD={fd!r}"
         else:
@@ -207,7 +222,7 @@ def test_gradient_on_the_extension_of_a_fault_edge(okada, dip, x, y, z):
 # arguments of the arctangent in A5 / AI4 vanish.  The station is regular, but
 # reverse mode returned nan there, and forward mode (like a mere zero derivative
 # for sqrt(XI**2 + Q**2)) a finite but wrong derivative along the strike: by
-# O(1) for an inclined fault, by a factor 1/DIP_GRAD_FLOOR for a vertical one.
+# O(1) for an inclined fault, by a factor 1e3 for a vertical one (v0.2.1).
 # With an oblique strike the line is reached only to rounding; the gradient must
 # not depend on that.
 END_LINE_CASES = [(dip, strike, along, z)
@@ -230,7 +245,7 @@ def test_gradient_in_the_fault_plane_level_with_a_fault_end(okada, dip, strike, 
     params = {k: put(v, cpu) for k, v in dict(EDGE_FAULT, dip=dip, strike=strike).items()}
     for name in PARAM_NAMES:
         if vertical and name == "dip":
-            continue        # a finite difference would cross the snap band at dip=90
+            continue        # d/d(dip) at the vertical: test_near_vertical.py
         fd = _fd_grad(okada, coords, params, name)
         g = okada.gradient(coords, params, arg=name, compute_strain=False)
         for mode, ad in (("reverse", _ad_grad(okada, coords, params, name)),
@@ -247,8 +262,8 @@ def test_gradient_in_the_fault_plane_level_with_a_fault_end(okada, dip, strike, 
 # and Q used to be zero only up to rounding, and the derivatives at the two XI
 # corners, ~1/distance to that line, did not cancel: the gradient was off by up to
 # 100%, depending on how y*cos(dip) etc. happened to round.
-# (Vertical faults are left out: there the known DIP_GRAD_FLOOR error, README Remark
-# 4, reaches 2% of a small derivative one kilometre off the fault end.)
+# (Vertical faults were left out: there the surrogate gradient of v0.2.2, good to
+# about 1e-3, reached 2% of a small derivative one kilometre off the fault end.)
 TRACE_LINE_CASES = [(dip, strike, along) for dip in (20.0, 45.0) for strike in (0.0, 30.0)
                     for along in (-100.0, -10.0, 11.0)]
 
@@ -263,7 +278,10 @@ def test_gradient_on_the_extension_of_a_surface_trace(okada, dip, strike, along,
         coords["z"] = put([z], cpu)
     params = {k: put(v, cpu) for k, v in dict(EDGE_FAULT, dip=dip, strike=strike, depth=0.0).items()}
     for name in PARAM_NAMES:
-        fd = _fd_grad(okada, coords, params, name)
+        # depth = 0: the fault reaches the surface, and depth < 0 is flagged
+        # (IRET = 2, zero output), so the difference must not step upwards.
+        fd = (_fd_grad_into_the_medium if name == "depth" else _fd_grad)(
+            okada, coords, params, name)
         g = okada.gradient(coords, params, arg=name, compute_strain=False)
         for mode, ad in (("reverse", _ad_grad(okada, coords, params, name)),
                          ("forward", float((g[0] + 2.0 * g[1] + 3.0 * g[2]).sum()))):
@@ -286,36 +304,40 @@ def test_every_source_parameter_can_be_vmapped(okada, name, with_z):
         assert bool(jnp.allclose(out[i], one, rtol=1e-12, atol=1e-15))
 
 
-@pytest.mark.xfail(strict=True, reason="known limitation near a vertical fault "
-                   "(README, Remark 4): gradients good to about 1e-3")
+# Tolerance for the vertical fault below.  The measured worst case is 3.1e-9
+# (strike, depth stations); the finite difference itself is good to about that.
+VERTICAL_FD_TOL = 1e-7
+
+
 @pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
 def test_non_dip_gradients_on_a_vertical_fault(okada, with_z):
-    """Near dip=90 the A-, B- and C-terms take their whole derivative from the
-    inclined formula at a dip rotated DIP_GRAD_FLOOR away, so every parameter is
-    off by about 1e-3 (surface) or 1e-4 (depth), up to 1% next to the plane of
-    the fault.  Extrapolating from two rotations would bring this to about 1e-6
-    but costs 10-30% on every evaluation, so it was not adopted."""
+    """At dip=90 every parameter derivative matches a finite difference.
+
+    Up to v0.2.2 the A-, B- and C-terms took their whole derivative near a
+    vertical fault from the inclined formula at a dip rotated 1e-3 rad away,
+    so every parameter was off by about 1e-3 (an xfail here).  The formulae
+    without 1/cos(dip) differentiate directly.  (d/d(dip) near the vertical is
+    checked in test_near_vertical.py.)"""
     cpu = jax.devices("cpu")[0]
     coords = make_coords(cpu, with_z=with_z)
     params = make_params(cpu, dip=90.0)
     for name in PARAM_NAMES:
         if name != "dip":
-            _assert_close(_ad_grad(okada, coords, params, name),
-                          _fd_grad(okada, coords, params, name), f"d/d({name}) at dip=90")
+            ad, fd = _ad_grad(okada, coords, params, name), _fd_grad(okada, coords, params, name)
+            err = abs(ad - fd) / max(abs(fd), abs(ad), 1e-12)
+            assert err < VERTICAL_FD_TOL, \
+                f"d/d({name}) at dip=90: AD={ad!r} vs FD={fd!r} (rel. err {err:.3e})"
 
 
 @pytest.mark.parametrize("with_z", [False, True], ids=["surface", "depth"])
-def test_gradients_inside_the_surrogate_zone_continue_those_outside(okada, with_z):
-    """Below |cos(dip)| = DIP_GRAD_FLOOR every derivative comes from the surrogate.
-    The gradient is a smooth function of cos(dip), so a polynomial fitted to the
-    gradients just outside the zone, where the inclined formulae are accurate,
-    predicts those inside it.  A finite difference cannot check this: the values
-    there lose digits to the same 1/cos(dip) cancellation.  For the same reason
-    1e-6 < |cos(dip)| < 1e-4 is left out: the values themselves, and with them
-    d/d(rake) and d/d(slip), are good to only about eps/cos(dip)**2 there.
-
-    The tolerance is the known limitation (README, Remark 4), about 1e-3; this
-    guards against it getting worse."""
+def test_gradients_near_the_vertical_continue_those_outside(okada, with_z):
+    """The gradient is a smooth function of cos(dip), so a polynomial fitted to
+    the gradients at 2e-3 <= |cos(dip)| <= 1e-2 predicts those closer to the
+    vertical.  Up to v0.2.2 every derivative below |cos(dip)| = 1e-3 came from a
+    surrogate (the inclined formula 1e-3 rad away), good to about 1e-3, and
+    1e-6 < |cos(dip)| < 1e-4 had to be left out because the values themselves
+    lost digits to the 1/cos(dip) cancellation.  The formulae without that
+    division hold throughout; measured 4.6e-12 (the polynomial fit)."""
     cpu = jax.devices("cpu")[0]
     coords = make_coords(cpu, with_z=with_z)
     grad = jax.jit(jax.grad(lambda p: _functional(okada, coords, p)))
@@ -326,8 +348,8 @@ def test_gradients_inside_the_surrogate_zone_continue_those_outside(okada, with_
 
     nodes = np.array([2e-3, 4e-3, 6e-3, 8e-3, 1e-2])
     coef = np.polyfit(nodes, np.stack([gradients(c) for c in nodes]), len(nodes) - 1)
-    for cos_dip in (9e-4, 1e-4, 0.0):
+    for cos_dip in (9e-4, 1e-4, 1e-5, 1e-6, 1e-7, 0.0):
         got, ref = gradients(cos_dip), np.polyval(coef, cos_dip)
         for name, a, b in zip(PARAM_NAMES, got, ref):
             err = abs(a - b) / max(abs(a), abs(b), 1e-12)
-            assert err < 2e-3, f"d/d({name}) at cos(dip)={cos_dip}: {a!r} vs {b!r} (rel. err {err:.3e})"
+            assert err < 1e-9, f"d/d({name}) at cos(dip)={cos_dip}: {a!r} vs {b!r} (rel. err {err:.3e})"

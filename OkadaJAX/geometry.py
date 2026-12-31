@@ -1,7 +1,5 @@
 import jax.numpy as jnp
 
-from .utils import EPS_DIP, _surrogate_grad
-
 def setup(strike, dip, rake, slip, is_degree):
     """
     Calculate sine and cosine of angle variables.
@@ -23,12 +21,8 @@ def setup(strike, dip, rake, slip, is_degree):
         u_dip     = slip * jnp.sin(rake)
 
 
-    # Snap a near-vertical dip, as `medium_constants` does, on the value only so that
-    # d/d(dip) survives.
-    vertical = jnp.abs(cd) < EPS_DIP
-    sd = _surrogate_grad(vertical, jnp.where(vertical, jnp.sign(sd), sd), sd)
-    cd = _surrogate_grad(vertical, jnp.where(vertical, 0.0, cd), cd)
-
+    # No snapping of a near-vertical dip (the FORTRAN rounds |cos(dip)| < 1e-6
+    # to vertical): the kernels hold at and next to cos(dip) = 0.
 
     return [ss, cs, sd, cd, u_strike, u_dip]
 
